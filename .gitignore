@@ -1,0 +1,4 @@
+.elpa/
+.sandbox/
+*.elc
+transcripto-autoloads.el

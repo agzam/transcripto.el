@@ -1,0 +1,85 @@
+EMACS ?= emacs
+ELPA_DIR = $(CURDIR)/.elpa
+SANDBOX_DIR = $(CURDIR)/.sandbox
+AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
+PACKAGE_FILES = transcripto.el
+
+# Every Emacs invocation runs against a repo-local user-emacs-directory, so
+# nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
+# package dir).
+EMACS_BATCH = $(EMACS) -Q --batch --init-directory "$(SANDBOX_DIR)" \
+	--eval "(setq package-user-dir \"$(ELPA_DIR)\")" \
+	--eval "(require 'package)" \
+	--eval "(add-to-list 'package-archives '(\"melpa\" . \"https://melpa.org/packages/\"))" \
+	--eval "(package-initialize)"
+
+EMACS_SANDBOX = $(EMACS) -Q --init-directory "$(SANDBOX_DIR)" \
+	--eval "(setq package-user-dir \"$(ELPA_DIR)\")" \
+	--eval "(require 'package)" \
+	--eval "(package-initialize)"
+
+.PHONY: help deps test check-compile check-autoloads lint sandbox clean
+
+help:
+	@echo "Available commands:"
+	@echo "  make deps             Install dependencies into .elpa"
+	@echo "  make test             Run unit tests"
+	@echo "  make check-compile    Byte-compile with warnings as errors"
+	@echo "  make check-autoloads  Generate and load autoloads"
+	@echo "  make lint             Run package-lint and checkdoc"
+	@echo "  make sandbox          Launch emacs -Q with transcripto loaded"
+	@echo "  make clean            Remove build artifacts"
+
+$(ELPA_DIR):
+	@echo "Installing dependencies..."
+	$(EMACS_BATCH) \
+	--eval "(package-refresh-contents)" \
+	--eval "(package-install 'transient)" \
+	--eval "(package-install 'buttercup)" \
+	--eval "(package-install 'package-lint)"
+
+deps: $(ELPA_DIR)
+
+test: $(ELPA_DIR)
+	$(EMACS_BATCH) --directory . \
+	--eval "(setq buttercup-stack-frame-style 'omit)" \
+	-l test/transcripto-tests.el \
+	--funcall buttercup-run
+
+check-compile: $(ELPA_DIR)
+	@echo "Checking byte-compilation..."
+	$(EMACS_BATCH) --directory . \
+	--eval "(setq byte-compile-error-on-warn t)" \
+	--eval "(mapc #'byte-compile-file '($(patsubst %,\"%\",$(PACKAGE_FILES))))"
+	@rm -f *.elc
+
+check-autoloads:
+	@echo "Generating and loading autoloads..."
+	rm -f "$(AUTOLOADS)"
+	$(EMACS) -Q --batch --init-directory "$(SANDBOX_DIR)" \
+	--eval "(require 'loaddefs-gen)" \
+	--eval "(loaddefs-generate \"$(CURDIR)\" \"$(AUTOLOADS)\")" \
+	--eval "(load \"$(AUTOLOADS)\" nil 'nomessage)"
+
+lint: $(ELPA_DIR)
+	@echo "Running package-lint..."
+	$(EMACS_BATCH) --directory . \
+	--eval "(require 'package-lint)" \
+	-f package-lint-batch-and-exit $(PACKAGE_FILES)
+	@echo "Running checkdoc..."
+	$(EMACS_BATCH) --directory . \
+	--eval "(require 'checkdoc)" \
+	--eval "(require 'subr-x)" \
+	--eval "(mapc #'checkdoc-file '($(patsubst %,\"%\",$(PACKAGE_FILES))))" \
+	--eval "(when-let* ((buf (get-buffer \"*Warnings*\"))) \
+	           (when (< 0 (buffer-size buf)) (kill-emacs 1)))"
+
+sandbox: $(ELPA_DIR)
+	$(EMACS_SANDBOX) --directory . \
+	--eval "(require 'transcripto)" \
+	--eval "(message \"transcripto sandbox: package loaded\")"
+
+clean:
+	@echo "Cleaning build artifacts..."
+	rm -f *.elc test/*.elc "$(AUTOLOADS)"
+	rm -rf $(ELPA_DIR) $(SANDBOX_DIR)

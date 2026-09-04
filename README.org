@@ -1,0 +1,49 @@
+#+title: transcripto.el
+
+Transcribe local video and audio files, whole directories, and media URLs from Emacs.
+
+One transient drives the whole thing: pick the sources, pick the recognition options, pick the output formats, hit ~RET~. A speech recognition backend returns one canonical list of timed segments per job, and transcripto writes every requested format from that single run.
+
+* Status
+
+Early. The package is being built unit by unit; only the core (data model, backend registry, segment merging, writers, output naming) is in place.
+
+* Output formats
+
+| Format | Shape                                                        |
+|--------+--------------------------------------------------------------|
+| ~srt~    | numbered subtitle cues, wrapped at ~transcripto-cue-width~     |
+| ~vtt~    | WebVTT cues                                                  |
+| ~txt~    | prose, one paragraph per line                                |
+| ~org~    | a subtree with the source, one timestamped line per sentence |
+
+Sentences form when a cue ends on terminal punctuation; paragraphs break on pauses longer than ~transcripto-paragraph-gap-seconds~.
+
+* Backends
+
+whisper.cpp (~whisper-cli~) is the first backend, behind a small protocol: a backend declares its capabilities, the models it offers, the command line to run, and how to parse its result into segments. Register one with ~transcripto-register-backend~.
+
+* Planned transient
+
+- Recognition :: backend, model, language, translate, vocabulary prompt, VAD, time range
+- Output :: formats, cue width, destination, after-action, skip existing, keep downloads
+- URLs :: prefer existing captions, allow playlists
+- Batch :: recurse into directories, media extension filter
+- Actions :: transcribe, dry run, log, cancel, download model
+
+* Requirements
+
+- Emacs 29.1
+- ~ffmpeg~ to normalize local media
+- ~yt-dlp~ for URL sources
+- a backend program, ~whisper-cli~ by default
+
+* Development
+
+#+begin_src sh
+make deps
+make test
+make check-compile check-autoloads lint
+#+end_src
+
+Every Emacs invocation in the =Makefile= runs with ~--init-directory~ pointing at a repo-local sandbox, so tests never touch your real =~/.emacs.d=.
