@@ -30,11 +30,13 @@ help:
 	@echo "  make sandbox          Launch emacs -Q with transcripto loaded"
 	@echo "  make clean            Remove build artifacts"
 
+# transient is built into Emacs 29+, and package-install on the bare symbol
+# keeps the built-in; the archive descriptor installs the MELPA version.
 $(ELPA_DIR):
 	@echo "Installing dependencies..."
 	$(EMACS_BATCH) \
 	--eval "(package-refresh-contents)" \
-	--eval "(package-install 'transient)" \
+	--eval "(package-install (cadr (assq 'transient package-archive-contents)))" \
 	--eval "(package-install 'buttercup)" \
 	--eval "(package-install 'package-lint)"
 
