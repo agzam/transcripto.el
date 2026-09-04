@@ -2,7 +2,7 @@ EMACS ?= emacs
 ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
 AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
-PACKAGE_FILES = transcripto.el
+PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el
 
 # Every Emacs invocation runs against a repo-local user-emacs-directory, so
 # nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
@@ -18,12 +18,13 @@ EMACS_SANDBOX = $(EMACS) -Q --init-directory "$(SANDBOX_DIR)" \
 	--eval "(require 'package)" \
 	--eval "(package-initialize)"
 
-.PHONY: help deps test check-compile check-autoloads lint sandbox clean
+.PHONY: help deps test test-integration check-compile check-autoloads lint sandbox clean
 
 help:
 	@echo "Available commands:"
 	@echo "  make deps             Install dependencies into .elpa"
 	@echo "  make test             Run unit tests"
+	@echo "  make test-integration Run whisper-cli on the jfk.wav sample (skipped without whisper-cli)"
 	@echo "  make check-compile    Byte-compile with warnings as errors"
 	@echo "  make check-autoloads  Generate and load autoloads"
 	@echo "  make lint             Run package-lint and checkdoc"
@@ -46,14 +47,24 @@ test: $(ELPA_DIR)
 	$(EMACS_BATCH) --directory . \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/transcripto-tests.el \
+	-l test/transcripto-whisper-cpp-tests.el \
 	--funcall buttercup-run
 
+# Fetches the tiny.en model into .models on the first run; the specs skip
+# themselves when whisper-cli or its jfk.wav sample is absent, as in CI.
+test-integration: $(ELPA_DIR)
+	$(EMACS_BATCH) --directory . \
+	--eval "(setq buttercup-stack-frame-style 'omit)" \
+	-l test/transcripto-whisper-cpp-integration-tests.el \
+	--funcall buttercup-run
+
+# batch-byte-compile exits 1 when any file fails; byte-compile-file only
+# returns nil, which a plain --eval would drop.
 check-compile: $(ELPA_DIR)
 	@echo "Checking byte-compilation..."
 	$(EMACS_BATCH) --directory . \
 	--eval "(setq byte-compile-error-on-warn t)" \
-	--eval "(mapc #'byte-compile-file '($(patsubst %,\"%\",$(PACKAGE_FILES))))"
-	@rm -f *.elc
+	-f batch-byte-compile $(PACKAGE_FILES); status=$$?; rm -f *.elc; exit $$status
 
 check-autoloads:
 	@echo "Generating and loading autoloads..."

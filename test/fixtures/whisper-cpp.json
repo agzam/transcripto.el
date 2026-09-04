@@ -1,0 +1,98 @@
+{
+	"systeminfo": "WHISPER : COREML = 0 | OPENVINO = 0 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | MATMUL_INT8 = 1 | DOTPROD = 1 | ACCELERATE = 1 | OPENMP = 1 | REPACK = 1 | ",
+	"model": {
+		"type": "base",
+		"multilingual": true,
+		"vocab": 51865,
+		"audio": {
+			"ctx": 1500,
+			"state": 512,
+			"head": 8,
+			"layer": 6
+		},
+		"text": {
+			"ctx": 448,
+			"state": 512,
+			"head": 8,
+			"layer": 6
+		},
+		"mels": 80,
+		"ftype": 1
+	},
+	"params": {
+		"model": "/home/me/.local/share/transcripto/models/ggml-base.bin",
+		"language": "auto",
+		"translate": false
+	},
+	"result": {
+		"language": "en"
+	},
+	"transcription": [
+		{
+			"timestamps": {
+				"from": "00:00:00,000",
+				"to": "00:00:01,590"
+			},
+			"offsets": {
+				"from": 0,
+				"to": 1590
+			},
+			"text": " And so my fellow"
+		},
+		{
+			"timestamps": {
+				"from": "00:00:01,590",
+				"to": "00:00:05,030"
+			},
+			"offsets": {
+				"from": 1590,
+				"to": 5030
+			},
+			"text": " Americans, ask not"
+		},
+		{
+			"timestamps": {
+				"from": "00:00:05,030",
+				"to": "00:00:06,410"
+			},
+			"offsets": {
+				"from": 5030,
+				"to": 6410
+			},
+			"text": " what your country"
+		},
+		{
+			"timestamps": {
+				"from": "00:00:06,410",
+				"to": "00:00:08,370"
+			},
+			"offsets": {
+				"from": 6410,
+				"to": 8370
+			},
+			"text": " can do for you, ask"
+		},
+		{
+			"timestamps": {
+				"from": "00:00:08,370",
+				"to": "00:00:09,760"
+			},
+			"offsets": {
+				"from": 8370,
+				"to": 9760
+			},
+			"text": " what you can do for"
+		},
+		{
+			"timestamps": {
+				"from": "00:00:09,760",
+				"to": "00:00:11,000"
+			},
+			"offsets": {
+				"from": 9760,
+				"to": 11000
+			},
+			"text": " your country."
+		}
+	]
+}
