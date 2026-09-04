@@ -148,9 +148,8 @@ is a function of a job returning a list of `transcripto-segment'."
 Registration order survives a replacement, so callers can rely on the
 order backends are offered in.  Return BACKEND."
   (cl-check-type backend transcripto-backend)
-  (let* ((name (transcripto-backend-name backend))
-         (cell (assq name transcripto-backends)))
-    (if cell
+  (let ((name (transcripto-backend-name backend)))
+    (if-let* ((cell (assq name transcripto-backends)))
         (setcdr cell backend)
       (setq transcripto-backends
             (append transcripto-backends (list (cons name backend))))))
@@ -164,8 +163,9 @@ Return nil when no such backend is registered."
 (defun transcripto-backend-usable-p (backend)
   "Return non-nil when BACKEND reports that it can run on this machine.
 A backend without an `available-p' function counts as usable."
-  (let ((probe (transcripto-backend-available-p backend)))
-    (or (null probe) (funcall probe))))
+  (if-let* ((probe (transcripto-backend-available-p backend)))
+      (funcall probe)
+    t))
 
 (defun transcripto-backend-supports-p (backend capability)
   "Return non-nil when BACKEND lists CAPABILITY among its capabilities."
@@ -274,7 +274,7 @@ Return TEXT unchanged when WIDTH is nil or below one."
         (cond
          ((string-empty-p current)
           (setq current word))
-         ((< width (+ (length current) 1 (length word)))
+         ((< width (+ (string-width current) 1 (string-width word)))
           (push current lines)
           (setq current word))
          (t (setq current (concat current " " word)))))
@@ -326,21 +326,26 @@ Return TEXT unchanged when WIDTH is nil or below one."
             "\n")))
 
 (defun transcripto--url-at-seconds (url seconds)
-  "Return URL carrying a start time of SECONDS."
-  (let ((seconds (max 0 (floor seconds))))
-    (cond
-     ((string-match-p "[?&]t=" url)
-      (replace-regexp-in-string "\\([?&]t=\\)[^&#]*" (format "\\1%d" seconds) url))
-     ((string-match-p "\\?" url) (format "%s&t=%d" url seconds))
-     (t (format "%s?t=%d" url seconds)))))
+  "Return URL carrying a start time of SECONDS.
+The parameter lands in the query, ahead of any fragment."
+  (let* ((seconds (max 0 (floor seconds)))
+         (hash (or (string-search "#" url) (length url)))
+         (base (substring url 0 hash))
+         (fragment (substring url hash)))
+    (concat
+     (cond
+      ((string-match-p "[?&]t=" base)
+       (replace-regexp-in-string "\\([?&]t=\\)[^&]*" (format "\\1%d" seconds) base))
+      ((string-search "?" base) (format "%s&t=%d" base seconds))
+      (t (format "%s?t=%d" base seconds)))
+     fragment)))
 
 (defun transcripto-org-timestamp (source seconds)
   "Return the Org timestamp prefix for SOURCE at SECONDS.
 A URL source gets a link that opens the media at that offset, a file
 source a plain HH:MM:SS stamp."
-  (let ((clock (transcripto--format-clock seconds))
-        (url (plist-get source :url)))
-    (if url
+  (let ((clock (transcripto--format-clock seconds)))
+    (if-let* ((url (plist-get source :url)))
         (format "[[%s][%s]]" (transcripto--url-at-seconds url seconds) clock)
       clock)))
 
@@ -392,17 +397,16 @@ title and the source of an Org transcript."
                 (replace-regexp-in-string
                  "[ \t\n\r]+" "-"
                  (replace-regexp-in-string "[[:cntrl:]/\\\\:*?\"<>|]" "" name))
-                "-" "-")))
+                "-+" "-+")))
     (if (string-empty-p clean) "transcript" clean)))
 
 (defun transcripto--url-slug (url)
   "Return an identifier taken from URL, or nil when it holds none."
   (when (stringp url)
-    (let ((id (cond
-               ((string-match "[?&]v=\\([^&#]+\\)" url) (match-string 1 url))
-               ((string-match "\\`[a-z]+://[^/]+/\\(?:.*/\\)?\\([^/?#]+\\)" url)
-                (match-string 1 url)))))
-      (and id (not (string-empty-p id)) id))))
+    (cond
+     ((string-match "[?&]v=\\([^&#]+\\)" url) (match-string 1 url))
+     ((string-match "\\`[a-z]+://[^/]+/\\(?:.*/\\)?\\([^/?#]+\\)" url)
+      (match-string 1 url)))))
 
 (defun transcripto-source-name (source)
   "Return the output base name for SOURCE, without directory or extension."

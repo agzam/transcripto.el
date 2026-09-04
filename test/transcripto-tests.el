@@ -145,6 +145,11 @@
       (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "one two three four")))
               :to-equal "1\n00:00:00,000 --> 00:00:01,000\none two\nthree four\n")))
 
+  (it "measures cue width in columns, not characters"
+    (let ((transcripto-cue-width 5))
+      (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "日本 語")))
+              :to-equal "1\n00:00:00,000 --> 00:00:01,000\n日本\n語\n")))
+
   (it "leaves cue text alone when wrapping is off"
     (let ((transcripto-cue-width nil))
       (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "one two three four")))
@@ -216,7 +221,13 @@
 
   (it "replaces an existing start time"
     (expect (transcripto--url-at-seconds "https://youtu.be/abc?t=99&x=1" 7)
-            :to-equal "https://youtu.be/abc?t=7&x=1")))
+            :to-equal "https://youtu.be/abc?t=7&x=1"))
+
+  (it "keeps a fragment after the query"
+    (expect (transcripto--url-at-seconds "https://x.com/a#frag" 5)
+            :to-equal "https://x.com/a?t=5#frag")
+    (expect (transcripto--url-at-seconds "https://x.com/a?t=99#frag" 5)
+            :to-equal "https://x.com/a?t=5#frag")))
 
 ;;; Output naming
 
@@ -228,6 +239,10 @@
   (it "sanitizes the title of a URL"
     (expect (transcripto-source-name '(:type url :url "https://x.com/a" :title "My Talk / Part 1"))
             :to-equal "My-Talk-Part-1"))
+
+  (it "drops dash runs at both ends of a title"
+    (expect (transcripto-source-name '(:type url :url "https://x.com/a" :title " - Foo - "))
+            :to-equal "Foo"))
 
   (it "falls back to the video id"
     (expect (transcripto-source-name '(:type url :url "https://www.youtube.com/watch?v=abc123"))
