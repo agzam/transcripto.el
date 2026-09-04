@@ -63,6 +63,8 @@ check-autoloads:
 	--eval "(loaddefs-generate \"$(CURDIR)\" \"$(AUTOLOADS)\")" \
 	--eval "(load \"$(AUTOLOADS)\" nil 'nomessage)"
 
+# checkdoc's verb check is on in Emacs 29 and 30 and off from 31; pinning it on
+# makes every Emacs report the same docstring findings.
 lint: $(ELPA_DIR)
 	@echo "Running package-lint..."
 	$(EMACS_BATCH) --directory . \
@@ -72,6 +74,7 @@ lint: $(ELPA_DIR)
 	$(EMACS_BATCH) --directory . \
 	--eval "(require 'checkdoc)" \
 	--eval "(require 'subr-x)" \
+	--eval "(setq checkdoc-verb-check-experimental-flag t)" \
 	--eval "(mapc #'checkdoc-file '($(patsubst %,\"%\",$(PACKAGE_FILES))))" \
 	--eval "(when-let* ((buf (get-buffer \"*Warnings*\"))) \
 	           (when (< 0 (buffer-size buf)) (kill-emacs 1)))"

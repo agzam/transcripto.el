@@ -206,7 +206,7 @@ Terminal punctuation may be followed by closing quotes or brackets.")
   (string-match-p transcripto--sentence-end-regexp (string-trim-right text)))
 
 (defun transcripto--join-text (parts)
-  "Join PARTS into one string with whitespace runs collapsed to a space."
+  "Join PARTS into one string, collapsing each whitespace run to a space."
   (string-trim
    (replace-regexp-in-string "[ \t\n\r]+" " " (string-join parts " "))))
 
@@ -401,7 +401,7 @@ title and the source of an Org transcript."
     (if (string-empty-p clean) "transcript" clean)))
 
 (defun transcripto--url-slug (url)
-  "Return an identifier taken from URL, or nil when it holds none."
+  "Return an identifier taken from URL, or nil when URL has none."
   (when (stringp url)
     (cond
      ((string-match "[?&]v=\\([^&#]+\\)" url) (match-string 1 url))
