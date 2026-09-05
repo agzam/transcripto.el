@@ -524,9 +524,11 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
             (expect (cadr (member "-i" (nth 1 commands)))
                     :to-equal (expand-file-name "abc.webm" (file-name-directory wav)))
             (expect (nth 2 commands) :to-equal (list "fake" wav)))
+          ;; A bare :type inside `expect' reads as the OClosure type on
+          ;; Emacs 29; backquote quotes the keyword.
           (expect (transcripto-job-source job)
-                  :to-equal (list :type 'url :url "https://x.com/v" :title "My Video"
-                                  :path (expand-file-name "abc.webm" (file-name-directory wav))))
+                  :to-equal `(:type url :url "https://x.com/v" :title "My Video"
+                              :path ,(expand-file-name "abc.webm" (file-name-directory wav))))
           (expect (transcripto-job-outputs job)
                   :to-equal `((srt . ,(expand-file-name "My-Video.srt" dir))
                               (txt . ,(expand-file-name "My-Video.txt" dir))))

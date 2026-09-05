@@ -167,8 +167,10 @@ A name with a directory part gets that directory created."
 (describe "the job constructors"
   (it "build a file job on the expanded path with the slots applied"
     (let ((job (transcripto-job-for-file "~/x/a.mp4" :formats '(txt) :backend 'fake)))
+      ;; A bare :type inside `expect' reads as the OClosure type on Emacs 29;
+      ;; backquote quotes the keyword.
       (expect (transcripto-job-source job)
-              :to-equal (list :type 'file :path (expand-file-name "~/x/a.mp4")))
+              :to-equal `(:type file :path ,(expand-file-name "~/x/a.mp4")))
       (expect (transcripto-job-formats job) :to-equal '(txt))
       (expect (transcripto-job-backend job) :to-equal 'fake)))
 
@@ -178,9 +180,11 @@ A name with a directory part gets that directory created."
       (expect (transcripto-job-destination job) :to-equal "/out/")))
 
   (it "route targets by their shape"
-    (let ((jobs (transcripto-jobs-for-targets '("/media/a.mp4" "https://x.com/v") :formats '(srt))))
-      (expect (mapcar (lambda (job) (plist-get (transcripto-job-source job) :type)) jobs)
-              :to-equal '(file url))
+    (let* ((jobs (transcripto-jobs-for-targets '("/media/a.mp4" "https://x.com/v") :formats '(srt)))
+           ;; Read outside `expect': a bare :type in there reads as the
+           ;; OClosure type on Emacs 29.
+           (types (mapcar (lambda (job) (plist-get (transcripto-job-source job) :type)) jobs)))
+      (expect types :to-equal '(file url))
       (expect (mapcar #'transcripto-job-formats jobs) :to-equal '((srt) (srt))))))
 
 ;;; Commands
