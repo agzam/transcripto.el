@@ -22,15 +22,18 @@
 ;; transcripto writes every requested output format from that list:
 ;; subtitles (srt, vtt), plain prose (txt) and an Org outline (org).
 ;;
-;; This file holds the parts that depend on neither a backend nor a
-;; transport: customization, the data model, the backend registry,
-;; segment merging, the writers, and output file naming.
+;; This file holds customization, the data model, the backend registry,
+;; segment merging, the writers, output file naming, the job queue with
+;; its log, and the entry commands `transcripto', `transcripto-directory'
+;; and `transcripto-url'.  Backends and the yt-dlp transport live in
+;; their own files.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
+(require 'thingatpt)
 
 (defgroup transcripto nil
   "Transcribe media files and URLs."
@@ -59,7 +62,7 @@ yt-dlp fetches audio and existing captions for URL sources."
   '("mp4" "mkv" "mov" "webm" "avi" "m4v" "mpg" "mpeg"
     "mp3" "m4a" "wav" "flac" "ogg" "opus" "aac" "wma" "aiff")
   "File name extensions transcripto treats as media, without a leading dot.
-Directory scans and buffer detection use this list."
+Directory scans, Dired marks and buffer detection use this list."
   :type '(repeat string))
 
 (defcustom transcripto-output-directory nil
@@ -86,7 +89,7 @@ Every writing command takes a force argument that overrides this."
   :type 'boolean)
 
 (defcustom transcripto-keep-downloads nil
-  "Whether to keep audio downloaded for URL sources after a job finishes."
+  "Whether to keep the audio downloaded for a URL source, next to its transcripts."
   :type 'boolean)
 
 (defcustom transcripto-paragraph-gap-seconds 2.0
@@ -120,7 +123,8 @@ START-MS and END-MS are milliseconds from the start of the media."
 SOURCE is a plist with `:type' (`file' or `url'), `:path' or `:url' and
 an optional `:title'.  OPTIONS is a plist of recognition settings
 \(`:model', `:language', `:translate', `:prompt', `:vad', `:offset',
-`:duration', `:max-len').  AFTER-ACTION is nil, `open', `insert' or
+`:duration', `:max-len') plus `:captions', which lets a URL source use
+the captions its site already has.  AFTER-ACTION is nil, `open', `insert' or
 `copy'; MARKER is where an insert lands, captured by `transcripto-enqueue'.
 FORCE rewrites outputs that exist already.  STATUS moves from `queued'
 through `running' to `done', `skipped', `failed' or `cancelled'.  WAV
@@ -549,6 +553,12 @@ handling and limits its output to errors."
 
 ;;;; Queue
 
+(declare-function transcripto-ytdlp-download-command "transcripto-ytdlp"
+                  (url directory &optional allow-playlist))
+(declare-function transcripto-ytdlp-captions-command "transcripto-ytdlp"
+                  (url directory &optional language))
+(declare-function transcripto-ytdlp-parse-vtt "transcripto-ytdlp" (file))
+
 (defvar transcripto--queue nil
   "Jobs waiting to run, in order.")
 
@@ -569,9 +579,17 @@ handling and limits its output to errors."
         url
       (abbreviate-file-name (plist-get source :path)))))
 
+(defun transcripto--url-job-p (job)
+  "Return non-nil when the source of JOB is a URL."
+  (eq (plist-get (transcripto-job-source job) :type) 'url))
+
 (defun transcripto--job-formats (job)
   "Return the formats JOB writes, falling back to `transcripto-formats'."
   (or (transcripto-job-formats job) transcripto-formats))
+
+(defun transcripto--job-directory (job)
+  "Return the working directory of JOB, the one its wav lives in."
+  (file-name-directory (transcripto-job-wav job)))
 
 (defun transcripto--wav-file (job directory)
   "Return the wav file inside DIRECTORY that JOB normalizes into."
@@ -633,17 +651,24 @@ wrap them; an explicit `:max-len', even nil, is kept."
   (car (last (split-string (or (process-get process 'transcripto-tail) "")
                            "[\r\n]+" t "[ \t]+"))))
 
+(defun transcripto--printed-value (process tag)
+  "Return what PROCESS printed after `TAG=' at the start of a line, or nil."
+  (let ((output (or (process-get process 'transcripto-tail) "")))
+    (when (string-match (concat "^" (regexp-quote tag) "=\\(.*\\)$") output)
+      (string-trim (match-string 1 output)))))
+
 (defun transcripto--process-sentinel (process event job next)
   "Advance JOB once PROCESS has ended with EVENT.
-A clean exit calls NEXT; anything else fails JOB.  A process that is no
-longer `transcripto--process' was cancelled and changes nothing."
+A clean exit calls NEXT with PROCESS, whose output tail it may read;
+anything else fails JOB.  A process that is no longer
+`transcripto--process' was cancelled and changes nothing."
   (when (and (eq process transcripto--process)
              (memq (process-status process) '(exit signal)))
     (setq transcripto--process nil)
     (if (and (eq (process-status process) 'exit)
              (zerop (process-exit-status process)))
         (condition-case err
-            (funcall next)
+            (funcall next process)
           (error (transcripto--fail-job job (error-message-string err))))
       (transcripto--fail-job
        job (format "%s %s%s"
@@ -675,7 +700,7 @@ The process becomes `transcripto--process'; a failed start signals."
     (transcripto--run-process
      job
      (funcall (transcripto-backend-command backend) job (transcripto-job-wav job))
-     (lambda ()
+     (lambda (_process)
        (setf (transcripto-job-segments job)
              (funcall (transcripto-backend-parse backend) job))
        (transcripto--finish-job job 'done)))))
@@ -688,10 +713,82 @@ The process becomes `transcripto--process'; a failed start signals."
     (transcripto--run-process
      job
      (transcripto-normalize-command path (transcripto-job-wav job))
-     (lambda () (transcripto--transcribe job)))))
+     (lambda (_process) (transcripto--transcribe job)))))
+
+(defun transcripto--adopt-title (job process)
+  "Store the title PROCESS printed for JOB in its source, when it printed one."
+  (when-let* ((title (transcripto--printed-value process "title")))
+    (setf (transcripto-job-source job)
+          (plist-put (copy-sequence (transcripto-job-source job)) :title title))))
+
+(defun transcripto--keep-download (job file)
+  "Move FILE next to the outputs of JOB when downloads are kept; return its path.
+The file takes the output base name, so it sits beside its transcripts."
+  (if transcripto-keep-downloads
+      (let* ((directory (expand-file-name (transcripto-resolve-destination job)))
+             (target (expand-file-name
+                      (concat (transcripto-source-name (transcripto-job-source job))
+                              "." (file-name-extension file))
+                      directory)))
+        (make-directory directory t)
+        (rename-file file target t)
+        (transcripto-log-message "kept %s" (abbreviate-file-name target))
+        target)
+    file))
+
+(defun transcripto--download (job)
+  "Fetch the audio of the URL of JOB with yt-dlp, then normalize it.
+The tagged lines yt-dlp prints put the file into the source as `:path'
+and the media title as `:title'."
+  (let ((url (plist-get (transcripto-job-source job) :url)))
+    (transcripto-log-message "downloading %s" url)
+    (transcripto--run-process
+     job
+     (transcripto-ytdlp-download-command url (transcripto--job-directory job))
+     (lambda (process)
+       (let ((file (or (transcripto--printed-value process "file")
+                       (error "No file named by yt-dlp"))))
+         (transcripto--adopt-title job process)
+         (setf (transcripto-job-source job)
+               (plist-put (copy-sequence (transcripto-job-source job))
+                          :path (transcripto--keep-download job file)))
+         (transcripto--normalize job))))))
+
+(defun transcripto--captions-command (job directory)
+  "Return the yt-dlp argv that fetches the captions of JOB into DIRECTORY."
+  (transcripto-ytdlp-captions-command
+   (plist-get (transcripto-job-source job) :url)
+   directory
+   (or (plist-get (transcripto-job-options job) :language) transcripto-language)))
+
+(defun transcripto--fetch-captions (job)
+  "Fetch the captions of the URL of JOB; use them, or download the audio instead.
+A WebVTT file in the job directory becomes the segments of JOB, which
+then finishes without speech recognition."
+  (let ((url (plist-get (transcripto-job-source job) :url))
+        (directory (transcripto--job-directory job)))
+    (transcripto-log-message "fetching captions for %s" url)
+    (transcripto--run-process
+     job
+     (transcripto--captions-command job directory)
+     (lambda (process)
+       (transcripto--adopt-title job process)
+       (if-let* ((vtt (car (directory-files directory t "\\.vtt\\'"))))
+           (progn
+             (transcripto-log-message "using captions %s" (file-name-nondirectory vtt))
+             (setf (transcripto-job-segments job) (transcripto-ytdlp-parse-vtt vtt))
+             (transcripto--finish-job job 'done))
+         (transcripto-log-message "no captions for %s" url)
+         (transcripto--download job))))))
+
+(defun transcripto--fetch (job)
+  "Start the URL job JOB: captions first when asked for, else the audio download."
+  (if (plist-get (transcripto-job-options job) :captions)
+      (transcripto--fetch-captions job)
+    (transcripto--download job)))
 
 (defun transcripto--run-job (job)
-  "Start JOB: skip it when its outputs exist, else normalize and transcribe.
+  "Start JOB: skip it when its outputs exist, else fetch or normalize it.
 A failure before the first process starts fails JOB right here."
   (condition-case err
       (if (transcripto--skip-job-p job)
@@ -701,7 +798,9 @@ A failure before the first process starts fails JOB right here."
         (setf (transcripto-job-status job) 'running
               (transcripto-job-wav job) (transcripto--wav-file
                                          job (transcripto--make-job-directory)))
-        (transcripto--normalize job))
+        (if (transcripto--url-job-p job)
+            (transcripto--fetch job)
+          (transcripto--normalize job)))
     (error (transcripto--fail-job job (error-message-string err)))))
 
 (defun transcripto--start-next ()
@@ -753,21 +852,38 @@ The log names the files written and, apart, the existing ones kept."
   (transcripto--run-after-action job)
   (transcripto--run-after-job-hook job))
 
+(defun transcripto--check-output-clash (jobs)
+  "Signal a `user-error' when two of JOBS would write the same output file."
+  (let ((seen nil))
+    (dolist (job jobs)
+      (dolist (format (transcripto--job-formats job))
+        (let ((file (transcripto-output-file job format)))
+          (if-let* ((other (assoc file seen)))
+              (user-error "%s and %s would both write %s"
+                          (transcripto--job-label (cdr other))
+                          (transcripto--job-label job)
+                          (abbreviate-file-name file))
+            (push (cons file job) seen)))))))
+
 (defun transcripto-enqueue (jobs)
   "Queue JOBS and start working through them unless a job is running already.
 Every job gets its backend resolved and its option defaults filled in
 by `transcripto--prepare-job'; a job that inserts its transcript
-remembers point in the current buffer.  Return JOBS."
+remembers point in the current buffer.  A backend that cannot run, a
+missing ffmpeg or yt-dlp, and two jobs writing the same file are refused
+with a `user-error' before anything is queued.  Return JOBS."
   (let ((backends (delete-dups (mapcar #'transcripto--prepare-job jobs))))
     (dolist (backend backends)
       (unless (transcripto-backend-usable-p backend)
         (user-error "Backend %s cannot run on this machine"
                     (transcripto-backend-name backend))))
-    (when (and (seq-some (lambda (job)
-                           (eq (plist-get (transcripto-job-source job) :type) 'file))
-                         jobs)
-               (not (executable-find transcripto-ffmpeg-program)))
+    (unless (executable-find transcripto-ffmpeg-program)
       (user-error "%s is not on PATH" transcripto-ffmpeg-program))
+    (when (seq-some #'transcripto--url-job-p jobs)
+      (require 'transcripto-ytdlp)
+      (unless (executable-find transcripto-ytdlp-program)
+        (user-error "%s is not on PATH" transcripto-ytdlp-program)))
+    (transcripto--check-output-clash jobs)
     (dolist (job jobs)
       (setf (transcripto-job-status job) 'queued)
       (when (and (eq (transcripto-job-after-action job) 'insert)
@@ -803,15 +919,27 @@ remembers point in the current buffer.  Return JOBS."
 
 (defun transcripto-dry-run (jobs)
   "Log the commands JOBS would run and the files they would write; start nothing.
-The wav paths shown stand in for the per-job directories a real run
+The paths shown stand in for the per-job directories a real run
 creates.  The log buffer is shown at the end."
+  (when (seq-some #'transcripto--url-job-p jobs)
+    (require 'transcripto-ytdlp))
   (dolist (job jobs)
     (let* ((backend (transcripto--prepare-job job))
-           (path (plist-get (transcripto-job-source job) :path))
-           (wav (transcripto--wav-file job (transcripto-temp-directory))))
+           (source (transcripto-job-source job))
+           (path (plist-get source :path))
+           (directory (transcripto-temp-directory))
+           (wav (transcripto--wav-file job directory)))
       (transcripto-log-message "dry run: %s" (transcripto--job-label job))
       (if (transcripto--skip-job-p job)
           (transcripto--log-insert "  skipped: outputs exist\n")
+        (when (transcripto--url-job-p job)
+          (transcripto--log-insert
+           (concat "  " (combine-and-quote-strings
+                         (if (plist-get (transcripto-job-options job) :captions)
+                             (transcripto--captions-command job directory)
+                           (transcripto-ytdlp-download-command
+                            (plist-get source :url) directory)))
+                   "\n")))
         (when path
           (transcripto--log-insert
            (concat "  " (combine-and-quote-strings
@@ -871,6 +999,119 @@ transcript is written by then."
     (error (transcripto-log-message "after-action for %s failed: %s"
                                     (transcripto--job-label job)
                                     (error-message-string err)))))
+
+
+;;;; Sources
+
+(declare-function dired-get-marked-files "dired"
+                  (&optional localp arg filter distinguish-one-marked error))
+
+(defun transcripto--media-file-p (file)
+  "Return non-nil when FILE has an extension in `transcripto-media-extensions'."
+  (let ((extension (file-name-extension file)))
+    (and extension (member (downcase extension) transcripto-media-extensions) t)))
+
+(defun transcripto--url-p (string)
+  "Return non-nil when STRING is a URL with a scheme and nothing else."
+  (string-match-p "\\`[a-zA-Z][a-zA-Z0-9+.-]*://[^ \t\n]+\\'" string))
+
+(defun transcripto-job-for-file (path &rest slots)
+  "Return a job transcribing the media file PATH, with the struct SLOTS applied."
+  (apply #'transcripto-job-create
+         :source (list :type 'file :path (expand-file-name path))
+         slots))
+
+(defun transcripto-job-for-url (url &rest slots)
+  "Return a job transcribing the media at URL, with the struct SLOTS applied."
+  (apply #'transcripto-job-create :source (list :type 'url :url url) slots))
+
+(defun transcripto-jobs-for-targets (targets &rest slots)
+  "Return one job per element of TARGETS, media files or URLs, with SLOTS applied."
+  (mapcar (lambda (target)
+            (apply (if (transcripto--url-p target)
+                       #'transcripto-job-for-url
+                     #'transcripto-job-for-file)
+                   target slots))
+          targets))
+
+(defun transcripto-context-targets ()
+  "Return the media files or URLs found in the current context, or nil.
+In order: the marked media files in Dired, the media file the buffer
+visits, a URL at point, a URL at the head of the kill ring."
+  (or (and (derived-mode-p 'dired-mode)
+           (seq-filter #'transcripto--media-file-p (dired-get-marked-files)))
+      (and buffer-file-name
+           (transcripto--media-file-p buffer-file-name)
+           (list buffer-file-name))
+      (when-let* ((url (thing-at-point 'url t))
+                  ((transcripto--url-p url)))
+        (list url))
+      (when-let* ((text (ignore-errors (current-kill 0 t)))
+                  (url (string-trim text))
+                  ((transcripto--url-p url)))
+        (list url))))
+
+(defun transcripto-directory-media (directory &optional recursive)
+  "Return the media files in DIRECTORY, in name order.
+RECURSIVE non-nil descends into its subdirectories."
+  (sort (seq-filter #'transcripto--media-file-p
+                    (if recursive
+                        (directory-files-recursively directory "")
+                      (directory-files directory t)))
+        #'string<))
+
+(defun transcripto-read-urls ()
+  "Return the URLs on the lines of the active region, or read them one by one.
+Lines of the region that hold no URL are ignored; reading stops at an
+empty answer."
+  (if (use-region-p)
+      (seq-filter #'transcripto--url-p
+                  (split-string (buffer-substring-no-properties
+                                 (region-beginning) (region-end))
+                                "\n" t "[ \t]+"))
+    (let ((urls nil)
+          (url nil))
+      (while (not (string-empty-p
+                   (setq url (string-trim (read-string "URL (empty to finish): ")))))
+        (unless (transcripto--url-p url)
+          (user-error "Not a URL: %s" url))
+        (push url urls))
+      (nreverse urls))))
+
+;;;###autoload
+(defun transcripto (targets)
+  "Transcribe TARGETS, media files or URLs, with the default settings.
+Interactively, TARGETS come from `transcripto-context-targets': the
+marked media files in Dired, the media file the buffer visits, a URL at
+point or one at the head of the kill ring; failing all, a file is read
+from the minibuffer."
+  (interactive
+   (list (or (transcripto-context-targets)
+             (list (read-file-name "Transcribe media file: " nil nil t)))))
+  (require 'transcripto-whisper-cpp)
+  (transcripto-enqueue (transcripto-jobs-for-targets targets)))
+
+;;;###autoload
+(defun transcripto-directory (directory &optional recursive)
+  "Transcribe the media files in DIRECTORY with the default settings.
+RECURSIVE, the prefix argument interactively, descends into subdirectories."
+  (interactive (list (read-directory-name "Transcribe media in: " nil nil t)
+                     current-prefix-arg))
+  (require 'transcripto-whisper-cpp)
+  (let ((files (transcripto-directory-media directory recursive)))
+    (unless files
+      (user-error "No media files in %s" (abbreviate-file-name directory)))
+    (transcripto-enqueue (transcripto-jobs-for-targets files))))
+
+;;;###autoload
+(defun transcripto-url (urls)
+  "Transcribe the media at URLS with the default settings.
+Interactively, an active region supplies one URL per line; otherwise
+URLs are read one by one until an empty answer."
+  (interactive (list (transcripto-read-urls)))
+  (require 'transcripto-whisper-cpp)
+  (unless urls (user-error "No URL given"))
+  (transcripto-enqueue (transcripto-jobs-for-targets urls)))
 
 (provide 'transcripto)
 ;;; transcripto.el ends here

@@ -2,7 +2,7 @@ EMACS ?= emacs
 ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
 AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
-PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el
+PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el
 
 # Every Emacs invocation runs against a repo-local user-emacs-directory, so
 # nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
@@ -48,7 +48,9 @@ test: $(ELPA_DIR)
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/transcripto-tests.el \
 	-l test/transcripto-whisper-cpp-tests.el \
+	-l test/transcripto-ytdlp-tests.el \
 	-l test/transcripto-queue-tests.el \
+	-l test/transcripto-sources-tests.el \
 	--funcall buttercup-run
 
 # Fetches the tiny.en model into .models on the first run; the specs skip

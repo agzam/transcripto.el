@@ -3,15 +3,17 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Tests for the log, the ffmpeg argv, the job queue, cancel, dry run
-;;  and the after-actions.  A fake backend stands in for whisper-cli, and
-;;  every command the queue hands to `make-process' is swapped for a
-;;  shell stand-in, so neither ffmpeg nor whisper-cli runs here.
+;;  Tests for the log, the ffmpeg argv, the job queue, cancel, dry run,
+;;  the after-actions and URL jobs.  A fake backend stands in for
+;;  whisper-cli, and every command the queue hands to `make-process' is
+;;  swapped for a shell stand-in, so neither ffmpeg, whisper-cli nor
+;;  yt-dlp runs here.
 ;;
 ;;; Code:
 
 (require 'buttercup)
 (require 'transcripto)
+(require 'transcripto-ytdlp)
 
 ;;; Helpers
 
@@ -90,6 +92,41 @@ OVERRIDES come first: a constructor keyword takes its leftmost value."
                        :backend 'fake
                        :formats '(srt txt)))))
 
+(defun transcripto-queue-test--url-job (&rest overrides)
+  "Return a job on a URL writing srt and txt, with OVERRIDES."
+  (apply #'transcripto-job-create
+         (append overrides
+                 (list :source (list :type 'url :url "https://x.com/v")
+                       :backend 'fake
+                       :formats '(srt txt)))))
+
+(defun transcripto-queue-test--fetch-directory (command)
+  "Return the directory the yt-dlp COMMAND writes into."
+  (file-name-directory (cadr (member "-o" command))))
+
+(defun transcripto-queue-test--download-stand-in (command)
+  "Return a stand-in for the yt-dlp download COMMAND.
+It leaves an empty audio file behind and prints the two tagged lines."
+  (let ((file (shell-quote-argument
+               (expand-file-name "abc.webm" (transcripto-queue-test--fetch-directory command)))))
+    (list "sh" "-c" (format "touch %s && echo 'title=My Video' && echo file=%s" file file))))
+
+(defun transcripto-queue-test--captions-stand-in (command)
+  "Return a stand-in for the yt-dlp captions COMMAND.
+It leaves a two-cue caption file behind and prints the title line."
+  (let ((file (shell-quote-argument
+               (expand-file-name "abc.en.vtt" (transcripto-queue-test--fetch-directory command)))))
+    (list "sh" "-c"
+          (format "printf 'WEBVTT\\n\\n00:00:00.000 --> 00:00:01.000\\nHello there.\\n\\n00:00:01.000 --> 00:00:02.000\\nBye.\\n' > %s && echo 'title=My Video'"
+                  file))))
+
+(defun transcripto-queue-test--url-stand-in (command)
+  "Map COMMAND to the captions or download stand-in, or `true' for anything else."
+  (cond
+   ((member "--skip-download" command) (transcripto-queue-test--captions-stand-in command))
+   ((member "--print" command) (transcripto-queue-test--download-stand-in command))
+   (t '("true"))))
+
 (defmacro transcripto-queue-test-with-backend (&rest body)
   "Run BODY with the fake backend as the only registered one."
   (declare (indent 0))
@@ -109,6 +146,9 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
            (transcripto--process nil)
            (transcripto--temp-directory ,dir)
            (transcripto-ffmpeg-program "true")
+           (transcripto-ytdlp-program "true")
+           (transcripto-output-directory nil)
+           (transcripto-keep-downloads nil)
            (transcripto-skip-existing t)
            (transcripto-cue-width 42)
            (transcripto-after-job-functions nil)
@@ -426,7 +466,148 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
       (let ((transcripto-ffmpeg-program "transcripto-no-such-program"))
         (expect (transcripto-enqueue (list (transcripto-queue-test--job dir "a")))
                 :to-throw 'user-error)
-        (expect 'make-process :not :to-have-been-called)))))
+        (expect 'make-process :not :to-have-been-called))))
+
+  (it "rejects a missing yt-dlp before queuing a URL job"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-ytdlp-program "transcripto-no-such-program"))
+        (expect (transcripto-enqueue (list (transcripto-queue-test--job dir "a")
+                                           (transcripto-queue-test--url-job)))
+                :to-throw 'user-error '("transcripto-no-such-program is not on PATH"))
+        (expect transcripto--queue :to-be nil)
+        (expect 'make-process :not :to-have-been-called))))
+
+  (it "refuses two jobs that would write the same file, naming both"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-output-directory dir)
+            (jobs (list (transcripto-queue-test--job dir "a")
+                        (transcripto-queue-test--job (expand-file-name "sub/" dir) "a"))))
+        (expect (transcripto-enqueue jobs)
+                :to-throw 'user-error
+                (list (format "%s and %s would both write %s"
+                              (abbreviate-file-name (expand-file-name "a.mp4" dir))
+                              (abbreviate-file-name (expand-file-name "sub/a.mp4" dir))
+                              (abbreviate-file-name (expand-file-name "a.srt" dir)))))
+        (expect transcripto--queue :to-be nil)
+        (expect (transcripto-busy-p) :to-be nil)
+        (expect 'make-process :not :to-have-been-called))))
+
+  (it "lets jobs of the same name write into different directories"
+    (transcripto-queue-test-with-queue dir
+      (let ((sub (file-name-as-directory (expand-file-name "sub" dir))))
+        (make-directory sub)
+        (let ((jobs (list (transcripto-queue-test--job dir "a")
+                          (transcripto-queue-test--job sub "a"))))
+          (transcripto-enqueue jobs)
+          (transcripto-queue-test--drain)
+          (expect (mapcar #'transcripto-job-status jobs) :to-equal '(done done))
+          (expect (file-exists-p (expand-file-name "a.txt" dir)) :to-be t)
+          (expect (file-exists-p (expand-file-name "a.txt" sub)) :to-be t))))))
+
+;;; URL jobs
+
+(describe "a URL job"
+  (it "downloads the audio, then normalizes and transcribes it under the title"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-queue-test--stand-in #'transcripto-queue-test--url-stand-in)
+            (job (transcripto-queue-test--url-job)))
+        (transcripto-enqueue (list job))
+        (let ((wav (transcripto-job-wav job)))
+          (transcripto-queue-test--drain)
+          (expect (transcripto-job-status job) :to-equal 'done)
+          (let ((commands (reverse transcripto-queue-test--commands)))
+            (expect (length commands) :to-equal 3)
+            (expect (member "--print" (nth 0 commands)) :to-be-truthy)
+            (expect (car (last (nth 0 commands))) :to-equal "https://x.com/v")
+            (expect (transcripto-queue-test--fetch-directory (nth 0 commands))
+                    :to-equal (file-name-directory wav))
+            (expect (cadr (member "-i" (nth 1 commands)))
+                    :to-equal (expand-file-name "abc.webm" (file-name-directory wav)))
+            (expect (nth 2 commands) :to-equal (list "fake" wav)))
+          (expect (transcripto-job-source job)
+                  :to-equal (list :type 'url :url "https://x.com/v" :title "My Video"
+                                  :path (expand-file-name "abc.webm" (file-name-directory wav))))
+          (expect (transcripto-job-outputs job)
+                  :to-equal `((srt . ,(expand-file-name "My-Video.srt" dir))
+                              (txt . ,(expand-file-name "My-Video.txt" dir))))
+          (expect (file-exists-p (expand-file-name "My-Video.txt" dir)) :to-be t)
+          (expect (file-directory-p (file-name-directory wav)) :to-be nil)
+          (expect (transcripto-queue-test--log) :to-match "downloading https://x\\.com/v")))))
+
+  (it "keeps the download next to the outputs when asked"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-queue-test--stand-in #'transcripto-queue-test--url-stand-in)
+            (transcripto-keep-downloads t)
+            (job (transcripto-queue-test--url-job)))
+        (transcripto-enqueue (list job))
+        (transcripto-queue-test--drain)
+        (expect (transcripto-job-status job) :to-equal 'done)
+        (expect (file-exists-p (expand-file-name "My-Video.webm" dir)) :to-be t)
+        (expect (plist-get (transcripto-job-source job) :path)
+                :to-equal (expand-file-name "My-Video.webm" dir))
+        (expect (cadr (member "-i" (nth 1 (reverse transcripto-queue-test--commands))))
+                :to-equal (expand-file-name "My-Video.webm" dir))
+        (expect (transcripto-queue-test--log)
+                :to-match (regexp-quote (format "kept %s" (abbreviate-file-name
+                                                           (expand-file-name "My-Video.webm" dir))))))))
+
+  (it "uses the captions the site has and skips recognition"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-queue-test--stand-in #'transcripto-queue-test--url-stand-in)
+            (job (transcripto-queue-test--url-job :options '(:captions t))))
+        (transcripto-enqueue (list job))
+        (transcripto-queue-test--drain)
+        (expect (transcripto-job-status job) :to-equal 'done)
+        (expect (length transcripto-queue-test--commands) :to-equal 1)
+        (let ((command (car transcripto-queue-test--commands)))
+          (expect (member "--skip-download" command) :to-be-truthy)
+          (expect (member "--sub-langs" command) :to-be nil))
+        (expect (mapcar #'transcripto-segment-text (transcripto-job-segments job))
+                :to-equal '("Hello there." "Bye."))
+        (expect (plist-get (transcripto-job-source job) :title) :to-equal "My Video")
+        (expect (transcripto-queue-test--read (expand-file-name "My-Video.txt" dir))
+                :to-equal "Hello there. Bye.\n")
+        (expect (transcripto-queue-test--log) :to-match "using captions abc\\.en\\.vtt"))))
+
+  (it "falls back to the download when no captions appear"
+    (transcripto-queue-test-with-queue dir
+      (let ((transcripto-queue-test--stand-in
+             (lambda (command)
+               (if (member "--skip-download" command)
+                   '("sh" "-c" "echo 'title=My Video'")
+                 (transcripto-queue-test--url-stand-in command))))
+            (job (transcripto-queue-test--url-job :options '(:captions t :language "fr"))))
+        (transcripto-enqueue (list job))
+        (transcripto-queue-test--drain)
+        (expect (transcripto-job-status job) :to-equal 'done)
+        (let ((commands (reverse transcripto-queue-test--commands)))
+          (expect (length commands) :to-equal 4)
+          (expect (cadr (member "--sub-langs" (nth 0 commands))) :to-equal "fr")
+          (expect (member "--print" (nth 1 commands)) :to-be-truthy)
+          (expect (member "--skip-download" (nth 1 commands)) :to-be nil))
+        (expect (transcripto-job-segments job) :to-equal transcripto-queue-test--segments)
+        (expect (file-exists-p (expand-file-name "My-Video.srt" dir)) :to-be t)
+        (expect (transcripto-queue-test--log) :to-match "no captions for https://x\\.com/v"))))
+
+  (it "fails when yt-dlp names no file"
+    (transcripto-queue-test-with-queue dir
+      (let ((job (transcripto-queue-test--url-job)))
+        (transcripto-enqueue (list job))
+        (transcripto-queue-test--drain)
+        (expect (transcripto-job-status job) :to-equal 'failed)
+        (expect (length transcripto-queue-test--commands) :to-equal 1)
+        (expect (transcripto-queue-test--log) :to-match "failed: No file named by yt-dlp"))))
+
+  (it "shows its fetch command ahead of the backend line in a dry run"
+    (transcripto-queue-test-with-queue dir
+      (spy-on 'display-buffer)
+      (transcripto-dry-run (list (transcripto-queue-test--url-job)
+                                 (transcripto-queue-test--url-job :options '(:captions t))))
+      (expect 'make-process :not :to-have-been-called)
+      (let ((log (transcripto-queue-test--log)))
+        (expect log :to-match "^  true -f bestaudio/best --no-playlist .* https://x\\.com/v\n  fake .*v\\.wav$")
+        (expect log :to-match "^  true --skip-download .* https://x\\.com/v\n  fake .*v\\.wav$")
+        (expect log :not :to-match "-nostdin")))))
 
 (describe "transcripto-cancel"
   (it "kills the running process and drops the queued jobs"
