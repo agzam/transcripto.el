@@ -48,6 +48,7 @@ test: $(ELPA_DIR)
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/transcripto-tests.el \
 	-l test/transcripto-whisper-cpp-tests.el \
+	-l test/transcripto-queue-tests.el \
 	--funcall buttercup-run
 
 # Fetches the tiny.en model into .models on the first run; the specs skip

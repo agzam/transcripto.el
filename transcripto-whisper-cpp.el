@@ -108,15 +108,6 @@ The VAD model is not a speech model and stays out of the list."
 
 ;;;; Downloads
 
-(defun transcripto-whisper-cpp--log (format-string &rest args)
-  "Append the line FORMAT-STRING formatted with ARGS to the log and echo it."
-  (let ((line (apply #'format format-string args)))
-    (with-current-buffer (get-buffer-create "*transcripto*")
-      (save-excursion
-        (goto-char (point-max))
-        (insert line "\n")))
-    (message "%s" line)))
-
 (defun transcripto-whisper-cpp--finish-download (process event part file)
   "Move PART to FILE when PROCESS exited cleanly, else drop PART.
 EVENT is the sentinel's description of the state change.  A partial file
@@ -126,11 +117,11 @@ therefore never passes for a model."
              (zerop (process-exit-status process)))
         (progn
           (rename-file part file t)
-          (transcripto-whisper-cpp--log "transcripto: downloaded %s" file))
+          (transcripto-log-message "downloaded %s" file))
       (when (file-exists-p part) (delete-file part))
-      (transcripto-whisper-cpp--log "transcripto: download of %s failed (%s)"
-                                    (file-name-nondirectory file)
-                                    (string-trim event)))))
+      (transcripto-log-message "download of %s failed (%s)"
+                               (file-name-nondirectory file)
+                               (string-trim event)))))
 
 (defun transcripto-whisper-cpp--download (url file)
   "Fetch URL into FILE with curl in the background and return the process.
@@ -139,10 +130,10 @@ under a `.part' suffix and the sentinel renames the result.  Errors land
 in the `*transcripto*' buffer."
   (make-directory (file-name-directory file) t)
   (let ((part (concat file ".part")))
-    (transcripto-whisper-cpp--log "transcripto: downloading %s" url)
+    (transcripto-log-message "downloading %s" url)
     (make-process
      :name "transcripto-download"
-     :buffer (get-buffer-create "*transcripto*")
+     :buffer (transcripto-log-buffer)
      :command (list "curl" "--location" "--fail" "--silent" "--show-error"
                     "--output" part url)
      :connection-type 'pipe

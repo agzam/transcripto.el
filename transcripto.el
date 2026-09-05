@@ -100,7 +100,9 @@ line in seconds, and returns a string."
   :type 'function)
 
 (defcustom transcripto-after-job-functions nil
-  "Functions run with the `transcripto-job' struct after a job finishes."
+  "Functions run with the `transcripto-job' struct after a job finishes.
+The `status' slot of the job is `done', `skipped' or `failed' by then;
+a cancelled job does not reach the hook."
   :type 'hook)
 
 
@@ -118,9 +120,14 @@ START-MS and END-MS are milliseconds from the start of the media."
 SOURCE is a plist with `:type' (`file' or `url'), `:path' or `:url' and
 an optional `:title'.  OPTIONS is a plist of recognition settings
 \(`:model', `:language', `:translate', `:prompt', `:vad', `:offset',
-`:duration', `:max-len').  WAV holds the normalized audio, SEGMENTS the
-backend result, OUTPUTS an alist of (FORMAT . FILE)."
-  source backend options formats destination status wav segments outputs)
+`:duration', `:max-len').  AFTER-ACTION is nil, `open', `insert' or
+`copy'; MARKER is where an insert lands, captured by `transcripto-enqueue'.
+FORCE rewrites outputs that exist already.  STATUS moves from `queued'
+through `running' to `done', `skipped', `failed' or `cancelled'.  WAV
+holds the normalized audio, SEGMENTS the backend result, OUTPUTS an
+alist of (FORMAT . FILE)."
+  source backend options formats destination after-action marker force
+  status wav segments outputs)
 
 (defconst transcripto-supported-formats '(srt vtt txt org)
   "Output formats transcripto writes.  Each symbol doubles as the extension.")
@@ -389,6 +396,22 @@ title and the source of an Org transcript."
     (_ (error "Unknown transcript format: %S" format))))
 
 
+;;;; Temporary files
+
+(defvar transcripto--temp-directory nil
+  "Directory holding the working files of this session, once created.")
+
+(defun transcripto-temp-directory ()
+  "Return the directory for working files and transcripts nobody asked to keep.
+The directory is created on first use and lives until the system cleans
+its temporary files."
+  (unless (and transcripto--temp-directory
+               (file-directory-p transcripto--temp-directory))
+    (setq transcripto--temp-directory
+          (file-name-as-directory (make-temp-file "transcripto" t))))
+  transcripto--temp-directory)
+
+
 ;;;; Output naming
 
 (defun transcripto--sanitize-name (name)
@@ -417,22 +440,26 @@ title and the source of an Org transcript."
          (transcripto--url-slug (plist-get source :url))
          "transcript"))))
 
-(defun transcripto--source-directory (source)
-  "Return the directory a transcript of SOURCE defaults to."
-  (if (eq (plist-get source :type) 'file)
-      (file-name-directory (expand-file-name (plist-get source :path)))
-    default-directory))
+(defun transcripto-resolve-destination (job)
+  "Return the directory the outputs of JOB go to.
+The destination of JOB wins over `transcripto-output-directory'.  With
+neither, a file source gets its own directory, unless JOB only inserts
+or copies its transcript; then the files go to the temporary directory,
+as the outputs of a URL source do."
+  (or (transcripto-job-destination job)
+      transcripto-output-directory
+      (let ((source (transcripto-job-source job)))
+        (if (and (eq (plist-get source :type) 'file)
+                 (not (memq (transcripto-job-after-action job) '(insert copy))))
+            (file-name-directory (expand-file-name (plist-get source :path)))
+          (transcripto-temp-directory)))))
 
 (defun transcripto-output-file (job format)
   "Return the absolute file name for the FORMAT output of JOB.
-The destination of JOB wins over `transcripto-output-directory', which
-wins over the directory of the source."
-  (let* ((source (transcripto-job-source job))
-         (directory (or (transcripto-job-destination job)
-                        transcripto-output-directory
-                        (transcripto--source-directory source))))
-    (expand-file-name (format "%s.%s" (transcripto-source-name source) format)
-                      (expand-file-name directory))))
+The directory comes from `transcripto-resolve-destination'."
+  (expand-file-name
+   (format "%s.%s" (transcripto-source-name (transcripto-job-source job)) format)
+   (expand-file-name (transcripto-resolve-destination job))))
 
 (defun transcripto-skip-output-p (file &optional force)
   "Return non-nil when FILE exists and transcripto must not rewrite it.
@@ -455,6 +482,372 @@ Files that exist already survive unless FORCE is non-nil or
               (insert (transcripto-render format segments job)))))
         (push (cons format file) outputs)))
     (setf (transcripto-job-outputs job) (nreverse outputs))))
+
+
+;;;; Log
+
+(defconst transcripto-log-buffer-name "*transcripto*"
+  "Name of the buffer that collects log lines and process output.")
+
+(defun transcripto-log-buffer ()
+  "Return the log buffer, put into `special-mode' on first use."
+  (let ((buffer (get-buffer-create transcripto-log-buffer-name)))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'special-mode)
+        (special-mode)))
+    buffer))
+
+(defun transcripto--log-insert (string)
+  "Append STRING to the log buffer.
+Windows that show the end of the log keep following it."
+  (with-current-buffer (transcripto-log-buffer)
+    (save-excursion
+      (goto-char (point-max))
+      (let ((inhibit-read-only t))
+        (insert-before-markers string)))))
+
+(defun transcripto-log-message (format-string &rest args)
+  "Log FORMAT-STRING formatted with ARGS as a timestamped line and echo it.
+The line starts fresh even when process output left the log mid-line."
+  (let ((line (apply #'format format-string args)))
+    (transcripto--log-insert
+     (concat (with-current-buffer (transcripto-log-buffer)
+               (if (memq (char-before (point-max)) '(nil ?\n)) "" "\n"))
+             (format-time-string "%H:%M:%S ") line "\n"))
+    (message "transcripto: %s" line)))
+
+;;;###autoload
+(defun transcripto-log ()
+  "Show the transcripto log in another window without selecting it."
+  (interactive)
+  (display-buffer (transcripto-log-buffer)))
+
+
+;;;; Normalization
+
+(defun transcripto-normalize-command (input output)
+  "Return the ffmpeg argv that writes INPUT as 16 kHz mono 16-bit wav to OUTPUT.
+Backends read this one format whatever container or codec INPUT has.
+ffmpeg gets no terminal, so the argv also turns off its keyboard
+handling and limits its output to errors."
+  (list transcripto-ffmpeg-program "-nostdin" "-loglevel" "error" "-y"
+        "-i" (expand-file-name input)
+        "-vn" "-ac" "1" "-ar" "16000" "-c:a" "pcm_s16le"
+        (expand-file-name output)))
+
+
+;;;; Queue
+
+(defvar transcripto--queue nil
+  "Jobs waiting to run, in order.")
+
+(defvar transcripto--current nil
+  "The job being worked on, or nil when the queue is idle.")
+
+(defvar transcripto--process nil
+  "The process the current job waits on, or nil between steps.")
+
+(defun transcripto-busy-p ()
+  "Return non-nil while a job is running."
+  (and transcripto--current t))
+
+(defun transcripto--job-label (job)
+  "Return the URL or file of JOB for log lines."
+  (let ((source (transcripto-job-source job)))
+    (if-let* ((url (plist-get source :url)))
+        url
+      (abbreviate-file-name (plist-get source :path)))))
+
+(defun transcripto--job-formats (job)
+  "Return the formats JOB writes, falling back to `transcripto-formats'."
+  (or (transcripto-job-formats job) transcripto-formats))
+
+(defun transcripto--wav-file (job directory)
+  "Return the wav file inside DIRECTORY that JOB normalizes into."
+  (expand-file-name
+   (concat (transcripto-source-name (transcripto-job-source job)) ".wav")
+   directory))
+
+(defun transcripto--make-job-directory ()
+  "Create a working directory for one job and return it."
+  (file-name-as-directory
+   (make-temp-file (expand-file-name "job" (transcripto-temp-directory)) t)))
+
+(defun transcripto--delete-job-directory (job)
+  "Remove the working directory of JOB.
+Only a directory strictly inside `transcripto-temp-directory' is
+touched, so a wav the caller supplied stays where it is."
+  (when-let* ((wav (transcripto-job-wav job))
+              (directory (file-name-directory wav))
+              (root transcripto--temp-directory))
+    (when (and (string-prefix-p root directory)
+               (not (string= root directory))
+               (file-directory-p directory))
+      (delete-directory directory t))))
+
+(defun transcripto--prepare-job (job)
+  "Resolve the backend of JOB, fill in option defaults and return the backend.
+When the backend cuts cues to a length, `:max-len' defaults to
+`transcripto-cue-width' so cues end where the subtitle writers would
+wrap them; an explicit `:max-len', even nil, is kept."
+  (let* ((name (or (transcripto-job-backend job) transcripto-backend))
+         (backend (or (transcripto-get-backend name)
+                      (user-error "No transcription backend called %s" name))))
+    (setf (transcripto-job-backend job) name)
+    (when (and transcripto-cue-width
+               (< 0 transcripto-cue-width)
+               (transcripto-backend-supports-p backend 'max-len)
+               (not (plist-member (transcripto-job-options job) :max-len)))
+      (setf (transcripto-job-options job)
+            (plist-put (transcripto-job-options job) :max-len transcripto-cue-width)))
+    backend))
+
+(defun transcripto--skip-job-p (job)
+  "Return non-nil when every output of JOB exists and JOB must not rewrite them."
+  (and (not (transcripto-job-force job))
+       transcripto-skip-existing
+       (seq-every-p (lambda (format)
+                      (file-exists-p (transcripto-output-file job format)))
+                    (transcripto--job-formats job))))
+
+(defun transcripto--process-filter (process output)
+  "Append OUTPUT of PROCESS to the log and remember its tail for error reports."
+  (transcripto--log-insert output)
+  (let ((tail (concat (process-get process 'transcripto-tail) output)))
+    (process-put process 'transcripto-tail
+                 (substring tail (max 0 (- (length tail) 400))))))
+
+(defun transcripto--process-last-line (process)
+  "Return the last non-blank line PROCESS printed, or nil."
+  (car (last (split-string (or (process-get process 'transcripto-tail) "")
+                           "[\r\n]+" t "[ \t]+"))))
+
+(defun transcripto--process-sentinel (process event job next)
+  "Advance JOB once PROCESS has ended with EVENT.
+A clean exit calls NEXT; anything else fails JOB.  A process that is no
+longer `transcripto--process' was cancelled and changes nothing."
+  (when (and (eq process transcripto--process)
+             (memq (process-status process) '(exit signal)))
+    (setq transcripto--process nil)
+    (if (and (eq (process-status process) 'exit)
+             (zerop (process-exit-status process)))
+        (condition-case err
+            (funcall next)
+          (error (transcripto--fail-job job (error-message-string err))))
+      (transcripto--fail-job
+       job (format "%s %s%s"
+                   (car (process-command process))
+                   (string-trim event)
+                   (if-let* ((line (transcripto--process-last-line process)))
+                       (concat ": " line)
+                     ""))))
+    (transcripto--start-next)))
+
+(defun transcripto--run-process (job command next)
+  "Start COMMAND for JOB with its output in the log, then call NEXT on success.
+The process becomes `transcripto--process'; a failed start signals."
+  (transcripto--log-insert (concat "$ " (combine-and-quote-strings command) "\n"))
+  (setq transcripto--process
+        (make-process :name "transcripto"
+                      :command command
+                      :connection-type 'pipe
+                      :filter #'transcripto--process-filter
+                      :sentinel (lambda (process event)
+                                  (transcripto--process-sentinel process event job next)))))
+
+(defun transcripto--transcribe (job)
+  "Run the backend of JOB on its wav, then parse the result and finish JOB."
+  (let ((backend (transcripto-get-backend (transcripto-job-backend job))))
+    (transcripto-log-message "transcribing %s with %s"
+                             (transcripto--job-label job)
+                             (transcripto-backend-name backend))
+    (transcripto--run-process
+     job
+     (funcall (transcripto-backend-command backend) job (transcripto-job-wav job))
+     (lambda ()
+       (setf (transcripto-job-segments job)
+             (funcall (transcripto-backend-parse backend) job))
+       (transcripto--finish-job job 'done)))))
+
+(defun transcripto--normalize (job)
+  "Convert the media file of JOB to wav, then hand JOB to its backend."
+  (let ((path (or (plist-get (transcripto-job-source job) :path)
+                  (error "No media file to transcribe"))))
+    (transcripto-log-message "normalizing %s" (transcripto--job-label job))
+    (transcripto--run-process
+     job
+     (transcripto-normalize-command path (transcripto-job-wav job))
+     (lambda () (transcripto--transcribe job)))))
+
+(defun transcripto--run-job (job)
+  "Start JOB: skip it when its outputs exist, else normalize and transcribe.
+A failure before the first process starts fails JOB right here."
+  (condition-case err
+      (if (transcripto--skip-job-p job)
+          (progn
+            (transcripto-log-message "skipping %s: outputs exist" (transcripto--job-label job))
+            (transcripto--finish-job job 'skipped))
+        (setf (transcripto-job-status job) 'running
+              (transcripto-job-wav job) (transcripto--wav-file
+                                         job (transcripto--make-job-directory)))
+        (transcripto--normalize job))
+    (error (transcripto--fail-job job (error-message-string err)))))
+
+(defun transcripto--start-next ()
+  "Run queued jobs until one waits on a process or none is left.
+Nothing happens while a process is running."
+  (unless transcripto--process
+    (setq transcripto--current nil)
+    (while (and transcripto--queue (not transcripto--current))
+      (let ((job (pop transcripto--queue)))
+        (setq transcripto--current job)
+        (transcripto--run-job job)
+        (unless transcripto--process
+          (setq transcripto--current nil))))))
+
+(defun transcripto--run-after-job-hook (job)
+  "Run `transcripto-after-job-functions' with JOB, logging any error."
+  (condition-case err
+      (run-hook-with-args 'transcripto-after-job-functions job)
+    (error (transcripto-log-message "after-job hook failed for %s: %s"
+                                    (transcripto--job-label job)
+                                    (error-message-string err)))))
+
+(defun transcripto--fail-job (job reason)
+  "Mark JOB failed for REASON, log it, clean up and run the after-job hook."
+  (setf (transcripto-job-status job) 'failed)
+  (transcripto--delete-job-directory job)
+  (transcripto-log-message "%s failed: %s" (transcripto--job-label job) reason)
+  (transcripto--run-after-job-hook job))
+
+(defun transcripto--finish-job (job status)
+  "Write the outputs of JOB, mark it STATUS, then run its after-action and hook."
+  (transcripto-write-outputs job (transcripto-job-segments job) (transcripto-job-force job))
+  (setf (transcripto-job-status job) status)
+  (transcripto--delete-job-directory job)
+  (when (eq status 'done)
+    (transcripto-log-message "wrote %s" (mapconcat #'cdr (transcripto-job-outputs job) ", ")))
+  (transcripto--run-after-action job)
+  (transcripto--run-after-job-hook job))
+
+(defun transcripto-enqueue (jobs)
+  "Queue JOBS and start working through them unless a job is running already.
+Every job gets its backend resolved and its option defaults filled in
+by `transcripto--prepare-job'; a job that inserts its transcript
+remembers point in the current buffer.  Return JOBS."
+  (let ((backends (delete-dups (mapcar #'transcripto--prepare-job jobs))))
+    (dolist (backend backends)
+      (unless (transcripto-backend-usable-p backend)
+        (user-error "Backend %s cannot run on this machine"
+                    (transcripto-backend-name backend))))
+    (when (and (seq-some (lambda (job)
+                           (eq (plist-get (transcripto-job-source job) :type) 'file))
+                         jobs)
+               (not (executable-find transcripto-ffmpeg-program)))
+      (user-error "%s is not on PATH" transcripto-ffmpeg-program))
+    (dolist (job jobs)
+      (setf (transcripto-job-status job) 'queued)
+      (when (and (eq (transcripto-job-after-action job) 'insert)
+                 (not (transcripto-job-marker job)))
+        (setf (transcripto-job-marker job) (point-marker))))
+    (setq transcripto--queue (append transcripto--queue jobs))
+    (transcripto-log-message "queued %d job%s" (length jobs)
+                             (if (= 1 (length jobs)) "" "s"))
+    (unless transcripto--current
+      (transcripto--start-next))
+    jobs))
+
+;;;###autoload
+(defun transcripto-cancel ()
+  "Stop the running job and drop every queued one."
+  (interactive)
+  (let ((running transcripto--current)
+        (jobs (delq nil (cons transcripto--current transcripto--queue)))
+        (process transcripto--process))
+    (setq transcripto--queue nil
+          transcripto--current nil
+          transcripto--process nil)
+    (when (and process (process-live-p process))
+      (delete-process process))
+    (dolist (job jobs)
+      (setf (transcripto-job-status job) 'cancelled))
+    (when running
+      (transcripto--delete-job-directory running))
+    (if jobs
+        (transcripto-log-message "cancelled %d job%s" (length jobs)
+                                 (if (= 1 (length jobs)) "" "s"))
+      (message "transcripto: nothing to cancel"))))
+
+(defun transcripto-dry-run (jobs)
+  "Log the commands JOBS would run and the files they would write; start nothing.
+The wav paths shown stand in for the per-job directories a real run
+creates.  The log buffer is shown at the end."
+  (dolist (job jobs)
+    (let* ((backend (transcripto--prepare-job job))
+           (path (plist-get (transcripto-job-source job) :path))
+           (wav (transcripto--wav-file job (transcripto-temp-directory))))
+      (transcripto-log-message "dry run: %s" (transcripto--job-label job))
+      (if (transcripto--skip-job-p job)
+          (transcripto--log-insert "  skipped: outputs exist\n")
+        (when path
+          (transcripto--log-insert
+           (concat "  " (combine-and-quote-strings
+                         (transcripto-normalize-command path wav))
+                   "\n")))
+        (transcripto--log-insert
+         (concat "  " (combine-and-quote-strings
+                       (funcall (transcripto-backend-command backend) job wav))
+                 "\n"))
+        (transcripto--log-insert
+         (format "  writes %s\n"
+                 (mapconcat (lambda (format) (transcripto-output-file job format))
+                            (transcripto--job-formats job)
+                            ", "))))))
+  (transcripto-log))
+
+
+;;;; After-actions
+
+(defun transcripto--prose-output (job)
+  "Return the txt or org file JOB wrote, or nil when it wrote neither."
+  (let ((outputs (transcripto-job-outputs job)))
+    (or (alist-get 'txt outputs) (alist-get 'org outputs))))
+
+(defun transcripto--prose-text (job)
+  "Return the transcript of JOB as text.
+The txt or org file JOB wrote is used when there is one; otherwise the
+segments of JOB are rendered as txt."
+  (if-let* ((file (transcripto--prose-output job)))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (buffer-string))
+    (transcripto-render 'txt (transcripto-job-segments job) job)))
+
+(defun transcripto--run-after-action (job)
+  "Open, insert or copy the transcript of JOB as its after-action asks.
+An error here is logged and leaves the status of JOB alone: the
+transcript is written by then."
+  (condition-case err
+      (pcase (transcripto-job-after-action job)
+        ('open
+         (when-let* ((file (or (transcripto--prose-output job)
+                               (cdar (transcripto-job-outputs job)))))
+           (display-buffer (find-file-noselect file)
+                           '(nil (inhibit-same-window . t)))))
+        ('insert
+         (let ((marker (transcripto-job-marker job)))
+           (with-current-buffer (marker-buffer marker)
+             (save-excursion
+               (goto-char marker)
+               (insert (transcripto--prose-text job))))
+           (set-marker marker nil)))
+        ('copy
+         (kill-new (transcripto--prose-text job))
+         (transcripto-log-message "copied the transcript of %s"
+                                  (transcripto--job-label job))))
+    (error (transcripto-log-message "after-action for %s failed: %s"
+                                    (transcripto--job-label job)
+                                    (error-message-string err)))))
 
 (provide 'transcripto)
 ;;; transcripto.el ends here
