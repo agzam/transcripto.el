@@ -1,5 +1,6 @@
 .elpa/
 .sandbox/
 .models/
+.e2e/
 *.elc
 transcripto-autoloads.el

@@ -119,24 +119,28 @@ therefore never passes for a model."
           (rename-file part file t)
           (transcripto-log-message "downloaded %s" file))
       (when (file-exists-p part) (delete-file part))
-      (transcripto-log-message "download of %s failed (%s)"
+      (transcripto-log-message "download of %s failed (%s%s)"
                                (file-name-nondirectory file)
-                               (string-trim event)))))
+                               (string-trim event)
+                               (if-let* ((line (transcripto--process-last-line process)))
+                                   (concat ": " line)
+                                 "")))))
 
 (defun transcripto-whisper-cpp--download (url file)
   "Fetch URL into FILE with curl in the background and return the process.
 The model files weigh up to 1.6 GB, so curl streams them straight to disk
-under a `.part' suffix and the sentinel renames the result.  Errors land
-in the `*transcripto*' buffer."
+under a `.part' suffix and the sentinel renames the result.  What curl
+prints goes to the end of the `*transcripto*' buffer through the queue's
+filter, so it lands after whatever a running job logged meanwhile."
   (make-directory (file-name-directory file) t)
   (let ((part (concat file ".part")))
     (transcripto-log-message "downloading %s" url)
     (make-process
      :name "transcripto-download"
-     :buffer (transcripto-log-buffer)
      :command (list "curl" "--location" "--fail" "--silent" "--show-error"
                     "--output" part url)
      :connection-type 'pipe
+     :filter #'transcripto--process-filter
      :sentinel (lambda (process event)
                  (transcripto-whisper-cpp--finish-download process event part file)))))
 

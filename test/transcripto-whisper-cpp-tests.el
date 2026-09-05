@@ -70,6 +70,7 @@ Return the job and its segments as a cons."
     (make-process :name "transcripto-test"
                   :command command
                   :connection-type 'pipe
+                  :filter #'transcripto--process-filter
                   :sentinel (lambda (process event)
                               (transcripto-whisper-cpp--finish-download process event part file)
                               (setq done t)))
@@ -242,6 +243,15 @@ Return the job and its segments as a cons."
           (expect (transcripto-whisper-cpp-test--value command "--output")
                   :to-equal (expand-file-name "ggml-tiny.en.bin.part" dir))))))
 
+  (it "sends what curl prints through the log filter, not a process buffer"
+    (spy-on 'make-process :and-return-value 'fake-process)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((transcripto-whisper-cpp-model-directory dir))
+        (transcripto-whisper-cpp-download-model "tiny.en")
+        (let ((args (spy-calls-args-for 'make-process 0)))
+          (expect (plist-get args :filter) :to-be #'transcripto--process-filter)
+          (expect (plist-member args :buffer) :to-be nil)))))
+
   (it "keeps a model already on disk unless forced"
     (spy-on 'make-process :and-return-value 'fake-process)
     (transcripto-whisper-cpp-test-with-temp-dir dir
@@ -295,7 +305,18 @@ Return the job and its segments as a cons."
         (write-region "half" nil part nil 'silent)
         (transcripto-whisper-cpp-test--finish '("false") part file)
         (expect (file-exists-p file) :to-be nil)
-        (expect (file-exists-p part) :to-be nil)))))
+        (expect (file-exists-p part) :to-be nil))))
+
+  (it "names the last line curl printed in the failure"
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((part (expand-file-name "ggml-x.bin.part" dir))
+            (file (expand-file-name "ggml-x.bin" dir)))
+        (transcripto-whisper-cpp-test--finish
+         '("sh" "-c" "echo 'curl: (56) The requested URL returned error: 404' >&2; exit 56")
+         part file)
+        (expect (with-current-buffer "*transcripto*" (buffer-string))
+                :to-match (regexp-quote
+                           "download of ggml-x.bin failed (exited abnormally with code 56: curl: (56) The requested URL returned error: 404)"))))))
 
 (provide 'transcripto-whisper-cpp-tests)
 ;;; transcripto-whisper-cpp-tests.el ends here

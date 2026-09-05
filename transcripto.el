@@ -499,12 +499,23 @@ Files that exist already survive unless FORCE is non-nil or
 
 (defun transcripto--log-insert (string)
   "Append STRING to the log buffer.
-Windows that show the end of the log keep following it."
+Point and the windows that sit at the end of the log move to the new
+end, the way comint does it; other positions stay.  Markers are left
+alone because `insert-before-markers' also drags along the start of a
+window opened on an empty log, which then shows nothing but its last,
+blank line."
   (with-current-buffer (transcripto-log-buffer)
-    (save-excursion
-      (goto-char (point-max))
-      (let ((inhibit-read-only t))
-        (insert-before-markers string)))))
+    (let* ((end (point-max))
+           (follow (= (point) end))
+           (followers (seq-filter (lambda (window) (= (window-point window) end))
+                                  (get-buffer-window-list (current-buffer) nil t)))
+           (inhibit-read-only t))
+      (save-excursion
+        (goto-char end)
+        (insert string))
+      (when follow (goto-char (point-max)))
+      (dolist (window followers)
+        (set-window-point window (point-max))))))
 
 (defun transcripto-log-message (format-string &rest args)
   "Log FORMAT-STRING formatted with ARGS as a timestamped line and echo it.
@@ -721,12 +732,24 @@ Nothing happens while a process is running."
   (transcripto--run-after-job-hook job))
 
 (defun transcripto--finish-job (job status)
-  "Write the outputs of JOB, mark it STATUS, then run its after-action and hook."
-  (transcripto-write-outputs job (transcripto-job-segments job) (transcripto-job-force job))
-  (setf (transcripto-job-status job) status)
-  (transcripto--delete-job-directory job)
-  (when (eq status 'done)
-    (transcripto-log-message "wrote %s" (mapconcat #'cdr (transcripto-job-outputs job) ", ")))
+  "Write the outputs of JOB, mark it STATUS, then run its after-action and hook.
+The log names the files written and, apart, the existing ones kept."
+  (let* ((force (transcripto-job-force job))
+         (kept (seq-filter (lambda (format)
+                             (transcripto-skip-output-p (transcripto-output-file job format) force))
+                           (transcripto--job-formats job))))
+    (transcripto-write-outputs job (transcripto-job-segments job) force)
+    (setf (transcripto-job-status job) status)
+    (transcripto--delete-job-directory job)
+    (when (eq status 'done)
+      (let ((outputs (transcripto-job-outputs job)))
+        (transcripto-log-message
+         "wrote %s%s"
+         (mapconcat #'cdr (seq-remove (lambda (output) (memq (car output) kept)) outputs) ", ")
+         (if kept
+             (format "; kept %s"
+                     (mapconcat #'cdr (seq-filter (lambda (output) (memq (car output) kept)) outputs) ", "))
+           "")))))
   (transcripto--run-after-action job)
   (transcripto--run-after-job-hook job))
 

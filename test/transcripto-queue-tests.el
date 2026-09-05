@@ -142,7 +142,28 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
     (transcripto-log-message "x")
     (expect (with-current-buffer (transcripto-log-buffer) buffer-read-only) :to-be t)
     (expect (with-current-buffer (transcripto-log-buffer) (derived-mode-p 'special-mode))
-            :to-be-truthy)))
+            :to-be-truthy))
+
+  (it "moves a window sitting at the end of the log along, not its start"
+    (let ((window (selected-window))
+          (buffer (transcripto-log-buffer)))
+      (with-current-buffer buffer
+        (set-window-buffer window buffer)
+        (transcripto-log-message "one")
+        (transcripto-log-message "two")
+        (expect (window-start window) :to-equal 1)
+        (expect (window-point window) :to-equal (point-max))
+        (expect (point) :to-equal (point-max)))))
+
+  (it "leaves a window that reads an earlier part of the log where it is"
+    (let ((window (selected-window))
+          (buffer (transcripto-log-buffer)))
+      (with-current-buffer buffer
+        (transcripto-log-message "one")
+        (set-window-buffer window buffer)
+        (set-window-point window 1)
+        (transcripto-log-message "two")
+        (expect (window-point window) :to-equal 1)))))
 
 (describe "transcripto-log"
   (it "displays the log buffer"
@@ -336,7 +357,7 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (expect (transcripto-queue-test--read (expand-file-name "a.txt" dir))
                 :to-equal "Hello there. Bye.\n"))))
 
-  (it "runs a job whose outputs exist only in part"
+  (it "runs a job whose outputs exist only in part and says which file it kept"
     (transcripto-queue-test-with-queue dir
       (write-region "old" nil (expand-file-name "a.srt" dir) nil 'silent)
       (let ((job (transcripto-queue-test--job dir "a")))
@@ -344,7 +365,13 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (transcripto-queue-test--drain)
         (expect (transcripto-job-status job) :to-equal 'done)
         (expect (transcripto-queue-test--read (expand-file-name "a.srt" dir)) :to-equal "old")
-        (expect (file-exists-p (expand-file-name "a.txt" dir)) :to-be t))))
+        (expect (file-exists-p (expand-file-name "a.txt" dir)) :to-be t)
+        (expect (transcripto-queue-test--log)
+                :to-match (regexp-quote (format "wrote %s; kept %s\n"
+                                                (expand-file-name "a.txt" dir)
+                                                (expand-file-name "a.srt" dir))))
+        (expect (transcripto-queue-test--log)
+                :not :to-match (regexp-quote (format "wrote %s, " (expand-file-name "a.srt" dir)))))))
 
   (it "appends to a running queue"
     (transcripto-queue-test-with-queue dir
