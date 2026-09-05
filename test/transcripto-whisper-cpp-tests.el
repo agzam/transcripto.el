@@ -104,6 +104,10 @@ Return the job and its segments as a cons."
     (expect (member "-tr" (transcripto-whisper-cpp-test--argv :translate t)) :to-be-truthy)
     (expect (member "-tr" (transcripto-whisper-cpp-test--argv)) :to-be nil))
 
+  (it "appends `transcripto-whisper-cpp-extra-arguments' after the fixed flags"
+    (let ((transcripto-whisper-cpp-extra-arguments '("-t" "8" "-ng")))
+      (expect (last (transcripto-whisper-cpp-test--argv) 4) :to-equal '("-pp" "-t" "8" "-ng"))))
+
   (it "passes the vocabulary prompt"
     (expect (transcripto-whisper-cpp-test--value
              (transcripto-whisper-cpp-test--argv :prompt "Emacs, Elisp, transient")

@@ -8,7 +8,6 @@
 ;; Version: 0.1.0
 ;; Keywords: multimedia tools
 ;; URL: https://github.com/agzam/transcripto.el
-;; Package-Requires: ((emacs "29.1") (transient "0.8.0"))
 ;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
@@ -58,6 +57,13 @@ See `transcripto-whisper-cpp-model-catalog' for the downloadable names."
   "File name of the voice activity detection model.
 A relative name is looked up in `transcripto-whisper-cpp-model-directory'."
   :type 'string
+  :group 'transcripto)
+
+(defcustom transcripto-whisper-cpp-extra-arguments nil
+  "Arguments appended to every whisper-cli command, one string each.
+The place for threads, processors, no-GPU and the like, for example
+\(\"-t\" \"8\" \"-ng\")."
+  :type '(repeat string)
   :group 'transcripto)
 
 
@@ -189,7 +195,8 @@ whisper-cli appends the extension itself, so the base carries none."
 Options come from the options plist of JOB: `:model' (a name from the
 model directory), `:language', `:translate', `:prompt', `:vad', `:offset'
 and `:duration' in milliseconds, and `:max-len' in characters.  The JSON
-result lands next to WAV, where `transcripto-whisper-cpp-parse' reads it."
+result lands next to WAV, where `transcripto-whisper-cpp-parse' reads it.
+`transcripto-whisper-cpp-extra-arguments' come last."
   (let* ((options (transcripto-job-options job))
          (model (or (plist-get options :model) transcripto-whisper-cpp-default-model))
          (prompt (plist-get options :prompt))
@@ -208,7 +215,8 @@ result lands next to WAV, where `transcripto-whisper-cpp-parse' reads it."
      (when offset (list "-ot" (number-to-string offset)))
      (when duration (list "-d" (number-to-string duration)))
      (when max-len (list "-ml" (number-to-string max-len)))
-     (list "-sow" "-oj" "-of" (transcripto-whisper-cpp--output-base wav) "-pp"))))
+     (list "-sow" "-oj" "-of" (transcripto-whisper-cpp--output-base wav) "-pp")
+     transcripto-whisper-cpp-extra-arguments)))
 
 (defun transcripto-whisper-cpp--read-json (file)
   "Return the JSON document in FILE as nested alists and lists."

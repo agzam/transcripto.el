@@ -3,9 +3,9 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Tests for the target resolvers, the directory scan, the URL reader,
-;;  the job constructors and the three entry commands.  The queue is
-;;  spied on, so nothing runs.
+;;  Tests for the source resolvers, the directory scan and expansion,
+;;  the URL reader, the job constructors and `transcripto-transcribe'.
+;;  The queue is spied on, so nothing runs.
 ;;
 ;;; Code:
 
@@ -66,14 +66,15 @@ A name with a directory part gets that directory created."
 
 ;;; Context
 
-(describe "transcripto-context-targets"
-  (it "takes the marked media files in Dired and leaves other marked files alone"
+(describe "transcripto-context-sources"
+  (it "takes the marked media files and directories in Dired, other marks aside"
     (transcripto-sources-test-with-temp-dir dir
-      (pcase-let ((`(,a ,b ,_c ,d)
-                   (transcripto-sources-test--touch dir "a.mp4" "b.txt" "c.mp3" "d.MKV")))
+      (pcase-let ((`(,a ,b ,_c ,d ,_e)
+                   (transcripto-sources-test--touch dir "a.mp4" "b.txt" "c.mp3" "d.MKV" "sub/e.wav")))
         (transcripto-sources-test-with-dired dir
-          (transcripto-sources-test--mark a b d)
-          (expect (transcripto-context-targets) :to-equal (list a d))))))
+          (transcripto-sources-test--mark a b d (expand-file-name "sub" dir))
+          (expect (transcripto-context-sources)
+                  :to-equal (list a d (expand-file-name "sub" dir)))))))
 
   (it "takes the media file at point in Dired when nothing is marked"
     (transcripto-sources-test-with-temp-dir dir
@@ -81,49 +82,59 @@ A name with a directory part gets that directory created."
         (transcripto-sources-test-with-kill-ring nil
           (transcripto-sources-test-with-dired dir
             (dired-goto-file c)
-            (expect (transcripto-context-targets) :to-equal (list c))
+            (expect (transcripto-context-sources) :to-equal (list c))
             (dired-goto-file b)
-            (expect (transcripto-context-targets) :to-be nil))))))
+            (expect (transcripto-context-sources) :to-be nil))))))
 
   (it "takes the media file the buffer visits"
     (with-temp-buffer
       (setq buffer-file-name "/media/talk.mp4")
-      (expect (transcripto-context-targets) :to-equal '("/media/talk.mp4"))
+      (expect (transcripto-context-sources) :to-equal '("/media/talk.mp4"))
       (setq buffer-file-name nil)))
 
   (it "ignores a visited file that is not media"
     (transcripto-sources-test-without-context
       (setq buffer-file-name "/notes/talk.org")
-      (expect (transcripto-context-targets) :to-be nil)
+      (expect (transcripto-context-sources) :to-be nil)
       (setq buffer-file-name nil)))
+
+  (it "takes the URLs, files and directories on the lines of the active region"
+    (transcripto-sources-test-with-temp-dir dir
+      (pcase-let ((`(,a) (transcripto-sources-test--touch dir "a.mp4")))
+        (with-temp-buffer
+          (insert "https://a.com/1\n  a note \n" a "\n" dir "\n/nowhere/x.mp4\n")
+          (let ((transient-mark-mode t))
+            (push-mark (point-min) t t)
+            (goto-char (point-max))
+            (expect (transcripto-context-sources) :to-equal (list "https://a.com/1" a dir)))))))
 
   (it "takes the URL at point"
     (with-temp-buffer
       (insert "see https://youtu.be/abc123 now")
       (goto-char 10)
-      (expect (transcripto-context-targets) :to-equal '("https://youtu.be/abc123"))))
+      (expect (transcripto-context-sources) :to-equal '("https://youtu.be/abc123"))))
 
   (it "prefers the visited media file to a URL at point"
     (with-temp-buffer
       (insert "https://youtu.be/abc123")
       (goto-char 3)
       (setq buffer-file-name "/media/talk.mp4")
-      (expect (transcripto-context-targets) :to-equal '("/media/talk.mp4"))
+      (expect (transcripto-context-sources) :to-equal '("/media/talk.mp4"))
       (setq buffer-file-name nil)))
 
   (it "takes a URL from the head of the kill ring, trimmed"
     (with-temp-buffer
       (insert "plain text")
       (transcripto-sources-test-with-kill-ring '(" https://x.com/v \n" "https://old.com/")
-        (expect (transcripto-context-targets) :to-equal '("https://x.com/v")))))
+        (expect (transcripto-context-sources) :to-equal '("https://x.com/v")))))
 
   (it "offers nothing when the kill ring holds no URL or is empty"
     (with-temp-buffer
       (insert "plain text")
       (transcripto-sources-test-with-kill-ring '("not a url" "https://old.com/")
-        (expect (transcripto-context-targets) :to-be nil))
+        (expect (transcripto-context-sources) :to-be nil))
       (transcripto-sources-test-with-kill-ring nil
-        (expect (transcripto-context-targets) :to-be nil)))))
+        (expect (transcripto-context-sources) :to-be nil)))))
 
 ;;; Directories
 
@@ -139,6 +150,32 @@ A name with a directory part gets that directory created."
       (pcase-let ((`(,b ,a ,_notes ,c)
                    (transcripto-sources-test--touch dir "b.mp4" "A.MP3" "notes.txt" "sub/c.wav")))
         (expect (transcripto-directory-media dir t) :to-equal (list a b c))))))
+
+(describe "transcripto-expand-sources"
+  (it "keeps URLs, expands files and scans directories recursively, once each"
+    (transcripto-sources-test-with-temp-dir dir
+      (pcase-let ((`(,b ,a ,_notes ,c)
+                   (transcripto-sources-test--touch dir "b.mp4" "A.MP3" "notes.txt" "sub/c.wav")))
+        (expect (transcripto-expand-sources (list "https://x.com/v" dir b "https://x.com/v"))
+                :to-equal (list "https://x.com/v" a b c))
+        (expect (transcripto-expand-sources (list "~/x/a.mp4"))
+                :to-equal (list (expand-file-name "~/x/a.mp4"))))))
+
+  (it "reports a directory without media and yields nothing for it"
+    (transcripto-sources-test-with-temp-dir dir
+      (transcripto-sources-test--touch dir "notes.txt")
+      (spy-on 'message)
+      (expect (transcripto-expand-sources (list dir)) :to-be nil)
+      (expect 'message :to-have-been-called-with "transcripto: no media files in %s"
+              (abbreviate-file-name dir)))))
+
+(describe "transcripto-source-kind"
+  (it "tells URLs, directories and files apart"
+    (transcripto-sources-test-with-temp-dir dir
+      (expect (transcripto-source-kind "https://x.com/v") :to-equal 'url)
+      (expect (transcripto-source-kind dir) :to-equal 'directory)
+      (expect (transcripto-source-kind "/nowhere/raw/") :to-equal 'directory)
+      (expect (transcripto-source-kind "/nowhere/a.mp4") :to-equal 'file))))
 
 ;;; URLs
 
@@ -179,81 +216,29 @@ A name with a directory part gets that directory created."
       (expect (transcripto-job-source job) :to-equal '(:type url :url "https://x.com/v"))
       (expect (transcripto-job-destination job) :to-equal "/out/")))
 
-  (it "route targets by their shape"
-    (let* ((jobs (transcripto-jobs-for-targets '("/media/a.mp4" "https://x.com/v") :formats '(srt)))
+  (it "route sources by their shape"
+    (let* ((jobs (transcripto-jobs-for-sources '("/media/a.mp4" "https://x.com/v") :formats '(srt)))
            ;; Read outside `expect': a bare :type in there reads as the
            ;; OClosure type on Emacs 29.
            (types (mapcar (lambda (job) (plist-get (transcripto-job-source job) :type)) jobs)))
       (expect types :to-equal '(file url))
       (expect (mapcar #'transcripto-job-formats jobs) :to-equal '((srt) (srt))))))
 
-;;; Commands
+;;; Scripts
 
-(describe "transcripto"
+(describe "transcripto-transcribe"
   (before-each
     (spy-on 'transcripto-enqueue :and-call-fake #'identity))
 
-  (it "queues a job for every target the context offers"
-    (with-temp-buffer
-      (setq buffer-file-name "/media/talk.mp4")
-      (call-interactively #'transcripto)
-      (setq buffer-file-name nil))
-    (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 0)))
-            :to-equal '((:type file :path "/media/talk.mp4"))))
-
-  (it "asks for a file when the context offers nothing"
-    (spy-on 'read-file-name :and-return-value "/media/other.mp3")
-    (transcripto-sources-test-without-context
-      (call-interactively #'transcripto))
-    (expect 'read-file-name :to-have-been-called)
-    (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 0)))
-            :to-equal '((:type file :path "/media/other.mp3"))))
-
-  (it "loads the default backend"
-    (transcripto '("/media/talk.mp4"))
-    (expect (featurep 'transcripto-whisper-cpp) :to-be t)))
-
-(describe "transcripto-directory"
-  (before-each
-    (spy-on 'transcripto-enqueue :and-call-fake #'identity))
-
-  (it "queues the media files of the directory, descending on a prefix argument"
+  (it "queues a job per expanded source with the slots applied and loads the backend"
     (transcripto-sources-test-with-temp-dir dir
       (pcase-let ((`(,a ,_notes ,c) (transcripto-sources-test--touch dir "a.mp4" "notes.txt" "sub/c.wav")))
-        (spy-on 'read-directory-name :and-return-value dir)
-        (let ((current-prefix-arg nil))
-          (call-interactively #'transcripto-directory))
-        (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 0)))
-                :to-equal `((:type file :path ,a)))
-        (let ((current-prefix-arg '(4)))
-          (call-interactively #'transcripto-directory))
-        (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 1)))
-                :to-equal `((:type file :path ,a) (:type file :path ,c))))))
-
-  (it "refuses a directory without media"
-    (transcripto-sources-test-with-temp-dir dir
-      (transcripto-sources-test--touch dir "notes.txt")
-      (expect (transcripto-directory dir) :to-throw 'user-error)
-      (expect 'transcripto-enqueue :not :to-have-been-called))))
-
-(describe "transcripto-url"
-  (before-each
-    (spy-on 'transcripto-enqueue :and-call-fake #'identity))
-
-  (it "queues a URL job per URL"
-    (transcripto-url '("https://a.com/1" "https://b.com/2"))
-    (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 0)))
-            :to-equal '((:type url :url "https://a.com/1") (:type url :url "https://b.com/2"))))
-
-  (it "reads its URLs interactively"
-    (spy-on 'transcripto-read-urls :and-return-value '("https://a.com/1"))
-    (call-interactively #'transcripto-url)
-    (expect (transcripto-sources-test--sources (car (spy-calls-args-for 'transcripto-enqueue 0)))
-            :to-equal '((:type url :url "https://a.com/1"))))
-
-  (it "refuses to run without a URL"
-    (expect (transcripto-url nil) :to-throw 'user-error)
-    (expect 'transcripto-enqueue :not :to-have-been-called)))
+        (let ((jobs (transcripto-transcribe (list dir "https://x.com/v") :formats '(org) :name "n")))
+          (expect (transcripto-sources-test--sources jobs)
+                  :to-equal `((:type file :path ,a) (:type file :path ,c) (:type url :url "https://x.com/v")))
+          (expect (mapcar #'transcripto-job-formats jobs) :to-equal '((org) (org) (org)))
+          (expect (mapcar #'transcripto-job-name jobs) :to-equal '("n" "n" "n"))
+          (expect (featurep 'transcripto-whisper-cpp) :to-be t))))))
 
 (provide 'transcripto-sources-tests)
 ;;; transcripto-sources-tests.el ends here

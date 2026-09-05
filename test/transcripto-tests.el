@@ -72,6 +72,30 @@
   (it "drops the fractional part"
     (expect (transcripto--format-clock 3723.9) :to-equal "01:02:03")))
 
+;;; Segment chunking
+
+(describe "transcripto-chunk-segments"
+  (it "splits a wide segment between words and shares its time by character count"
+    (expect (transcripto-test--tuples
+             (transcripto-chunk-segments
+              (transcripto-test--segments '(0 3000 "one two three four five six")) 13))
+            :to-equal '((0 1500 "one two three") (1500 3000 "four five six"))))
+
+  (it "leaves segments that fit, and blank ones, alone"
+    (let ((segments (transcripto-test--segments '(0 1000 "short") '(1000 2000 ""))))
+      (expect (transcripto-chunk-segments segments 10) :to-equal segments)))
+
+  (it "puts a word wider than the limit on a line of its own"
+    (expect (mapcar #'transcripto-segment-text
+                    (transcripto-chunk-segments
+                     (transcripto-test--segments '(0 1000 "a supercalifragilistic b")) 5))
+            :to-equal '("a" "supercalifragilistic" "b")))
+
+  (it "does nothing without a positive limit"
+    (let ((segments (transcripto-test--segments '(0 1000 "one two three four"))))
+      (expect (transcripto-chunk-segments segments nil) :to-equal segments)
+      (expect (transcripto-chunk-segments segments 0) :to-equal segments))))
+
 ;;; Segment merging
 
 (describe "transcripto-merge-segments"
@@ -271,7 +295,13 @@
   (it "uses the title of a URL source"
     (let ((transcripto-output-directory "/tmp/out"))
       (expect (transcripto-output-file (transcripto-test--url-job) 'vtt)
-              :to-equal "/tmp/out/Some-Talk.vtt"))))
+              :to-equal "/tmp/out/Some-Talk.vtt")))
+
+  (it "lets the name of the job win over the derived one"
+    (let ((transcripto-output-directory "/tmp/out"))
+      (expect (transcripto-output-file (transcripto-test--url-job :name "keynote") 'vtt)
+              :to-equal "/tmp/out/keynote.vtt")
+      (expect (transcripto-job-output-name (transcripto-test--file-job)) :to-equal "talk"))))
 
 (describe "transcripto-skip-output-p"
   (it "is nil for a file that does not exist"

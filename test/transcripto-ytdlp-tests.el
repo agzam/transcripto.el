@@ -61,20 +61,36 @@
               :to-equal "/opt/yt-dlp"))))
 
 (describe "transcripto-ytdlp-captions-command"
-  (it "writes the captions of a language as vtt without downloading and prints the title"
+  (it "writes the uploader's captions of a language as vtt and prints the title"
     (let ((transcripto-ytdlp-program "yt-dlp"))
       (expect (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp/work" "en")
-              :to-equal '("yt-dlp" "--skip-download" "--no-simulate"
-                          "--write-subs" "--write-auto-subs" "--sub-langs" "en"
+              :to-equal '("yt-dlp" "--skip-download" "--no-simulate" "--write-subs"
+                          "--sub-langs" "en"
                           "--sub-format" "vtt" "-o" "/tmp/work/%(id)s"
                           "--print" "title=%(title)s"
                           "https://youtu.be/abc"))))
+
+  (it "accepts generated captions too in mode any"
+    (let ((argv (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp" "en" 'any)))
+      (expect (member "--write-auto-subs" argv) :to-be-truthy)
+      (expect (member "--write-subs" argv) :to-be-truthy))
+    (expect (member "--write-auto-subs"
+                    (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp" "en" 'uploader))
+            :to-be nil))
 
   (it "leaves the language to yt-dlp for auto or no language"
     (expect (member "--sub-langs" (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp" "auto"))
             :to-be nil)
     (expect (member "--sub-langs" (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp"))
             :to-be nil)))
+
+(describe "transcripto-ytdlp-extra-arguments"
+  (it "come last on both commands"
+    (let ((transcripto-ytdlp-extra-arguments '("--cookies-from-browser" "firefox")))
+      (expect (last (transcripto-ytdlp-download-command "https://youtu.be/abc" "/tmp") 3)
+              :to-equal '("https://youtu.be/abc" "--cookies-from-browser" "firefox"))
+      (expect (last (transcripto-ytdlp-captions-command "https://youtu.be/abc" "/tmp") 3)
+              :to-equal '("https://youtu.be/abc" "--cookies-from-browser" "firefox")))))
 
 ;;; WebVTT parsing
 

@@ -8,7 +8,6 @@
 ;; Version: 0.1.0
 ;; Keywords: multimedia tools
 ;; URL: https://github.com/agzam/transcripto.el
-;; Package-Requires: ((emacs "29.1") (transient "0.8.0"))
 ;;
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
@@ -26,6 +25,13 @@
 
 (require 'transcripto)
 
+(defcustom transcripto-ytdlp-extra-arguments nil
+  "Arguments appended to every yt-dlp command, one string each.
+The place for cookies, proxies and extractor arguments, for example
+\(\"--cookies-from-browser\" \"firefox\")."
+  :type '(repeat string)
+  :group 'transcripto)
+
 
 ;;;; Command lines
 
@@ -40,29 +46,34 @@ two tagged lines, `title=TITLE' and then `file=PATH', for the queue to
 read back; the tags tell them apart from the warnings that share the
 pipe, and the path comes last because the queue keeps only the tail of
 the output.  Without ALLOW-PLAYLIST a URL naming both a video and a
-playlist yields the video alone."
+playlist yields the video alone.  `transcripto-ytdlp-extra-arguments'
+come last."
   (append (list transcripto-ytdlp-program "-f" "bestaudio/best")
           (unless allow-playlist (list "--no-playlist"))
           (list "-o" (transcripto-ytdlp--output-template directory "%(id)s.%(ext)s")
                 "--print" "after_move:title=%(title)s"
                 "--print" "after_move:file=%(filepath)s"
-                url)))
+                url)
+          transcripto-ytdlp-extra-arguments))
 
-(defun transcripto-ytdlp-captions-command (url directory &optional language)
+(defun transcripto-ytdlp-captions-command (url directory &optional language mode)
   "Return the yt-dlp argv for saving the captions of URL as WebVTT into DIRECTORY.
-Captions the uploader wrote win over generated ones.  LANGUAGE picks the
-track; nil or \"auto\" leaves the choice to yt-dlp, which takes English
-or else the first track.  The file is named ID.LANGUAGE.vtt.  A
-`--print' alone would turn the run into a dry one, hence `--no-simulate';
-the tagged `title=' line names the media for the queue."
-  (append (list transcripto-ytdlp-program "--skip-download" "--no-simulate"
-                "--write-subs" "--write-auto-subs")
+MODE `uploader', the default, asks for the captions the uploader wrote;
+`any' also accepts generated ones, which yt-dlp only takes when no
+uploader track exists.  LANGUAGE picks the track; nil or \"auto\" leaves
+the choice to yt-dlp, which takes English or else the first track.  The
+file is named ID.LANGUAGE.vtt.  A `--print' alone would turn the run
+into a dry one, hence `--no-simulate'; the tagged `title=' line names
+the media for the queue.  `transcripto-ytdlp-extra-arguments' come last."
+  (append (list transcripto-ytdlp-program "--skip-download" "--no-simulate" "--write-subs")
+          (when (eq mode 'any) (list "--write-auto-subs"))
           (when (and language (not (string= language "auto")))
             (list "--sub-langs" language))
           (list "--sub-format" "vtt"
                 "-o" (transcripto-ytdlp--output-template directory "%(id)s")
                 "--print" "title=%(title)s"
-                url)))
+                url)
+          transcripto-ytdlp-extra-arguments))
 
 
 ;;;; WebVTT

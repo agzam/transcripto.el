@@ -2,7 +2,7 @@ EMACS ?= emacs
 ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
 AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
-PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el
+PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el transcripto-menu.el
 
 # Every Emacs invocation runs against a repo-local user-emacs-directory, so
 # nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
@@ -51,6 +51,7 @@ test: $(ELPA_DIR)
 	-l test/transcripto-ytdlp-tests.el \
 	-l test/transcripto-queue-tests.el \
 	-l test/transcripto-sources-tests.el \
+	-l test/transcripto-menu-tests.el \
 	--funcall buttercup-run
 
 # Fetches the tiny.en model into .models on the first run; the specs skip
@@ -79,10 +80,13 @@ check-autoloads:
 
 # checkdoc's verb check is on in Emacs 29 and 30 and off from 31; pinning it on
 # makes every Emacs report the same docstring findings.
+# package-lint takes the prefix of a secondary file from its own name unless
+# the main file is named; every file here shares the transcripto prefix.
 lint: $(ELPA_DIR)
 	@echo "Running package-lint..."
 	$(EMACS_BATCH) --directory . \
 	--eval "(require 'package-lint)" \
+	--eval "(setq package-lint-main-file \"$(CURDIR)/transcripto.el\")" \
 	-f package-lint-batch-and-exit $(PACKAGE_FILES)
 	@echo "Running checkdoc..."
 	$(EMACS_BATCH) --directory . \
