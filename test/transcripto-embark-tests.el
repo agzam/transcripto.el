@@ -130,6 +130,12 @@ every source older than an existing output file, so it must not exist."
       (expect 'message :to-have-been-called-with "transcripto: %s from %s%s" "1 item" "embark" "")
       (expect 'transient-setup :to-have-been-called-with 'transcripto)))
 
+  (it "expands the abbreviated file name Embark hands over"
+    (transcripto-embark-test-with-queue
+      (transcripto-embark-transcribe "~/media/talk.mp4")
+      (expect (transcripto-embark-test--drafts)
+              :to-equal (list (expand-file-name "~/media/talk.mp4")))))
+
   (it "queues the media files of a directory, found recursively"
     (transcripto-embark-test-with-queue
       (transcripto-embark-test-with-temp-dir dir
@@ -198,13 +204,15 @@ every source older than an existing output file, so it must not exist."
       (goto-char 3)
       (expect (car (transcripto-embark-test--first-target)) :to-be 'identifier)))
 
-  (it "reach the action from a Dired line with the full path"
+  (it "reach the action from a Dired line, the file name abbreviated"
     (transcripto-embark-test-with-temp-dir dir
       (let ((file (car (transcripto-embark-test--touch dir "a.mp4"))))
         (with-current-buffer (dired-noselect dir)
           (dired-goto-file file)
+          ;; Embark hands over `abbreviate-file-name' of the file, which
+          ;; starts with ~ whenever the temporary directory sits under HOME.
           (expect (transcripto-embark-test--first-target)
-                  :to-equal (list 'file file 'transcripto-embark-transcribe))
+                  :to-equal (list 'file (abbreviate-file-name file) 'transcripto-embark-transcribe))
           (kill-buffer))))))
 
 ;;; transcripto-embark-tests.el ends here
