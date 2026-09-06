@@ -29,15 +29,25 @@
               (wav (expand-file-name "share/whisper-cpp/jfk.wav" prefix)))
     (and (file-exists-p wav) wav)))
 
+(defun transcripto-whisper-cpp-itest--download-live-p ()
+  "Return non-nil while a download process of the package is alive.
+The package starts a second curl when the first one is killed, so the
+returned process alone does not tell when the fetch is over."
+  (seq-some (lambda (process)
+              (and (process-live-p process)
+                   (string-prefix-p "transcripto-download" (process-name process))))
+            (process-list)))
+
 (defun transcripto-whisper-cpp-itest--download-model ()
   "Fetch the test model through the package command and wait for it.
 Return non-nil when the model file is in place afterwards."
   (let ((file (transcripto-whisper-cpp-model-file transcripto-whisper-cpp-itest--model))
-        (process (transcripto-whisper-cpp-download-model transcripto-whisper-cpp-itest--model))
+        (deadline (+ (float-time) 300))
         (tries 100))
-    (when process
-      (while (process-live-p process)
-        (accept-process-output process 1))
+    (when (transcripto-whisper-cpp-download-model transcripto-whisper-cpp-itest--model)
+      (while (and (transcripto-whisper-cpp-itest--download-live-p)
+                  (< (float-time) deadline))
+        (accept-process-output nil 0.2))
       ;; The sentinel that renames the file may run one wait later.
       (while (and (not (file-exists-p file)) (< 0 tries))
         (setq tries (1- tries))
@@ -45,12 +55,9 @@ Return non-nil when the model file is in place afterwards."
     (file-exists-p file)))
 
 (defun transcripto-whisper-cpp-itest--ensure-model ()
-  "Download the test model into the cache unless it is there already.
-Endpoint security agents on some machines kill the first fetch of a
-binary they have not seen; a second attempt goes through."
+  "Download the test model into the cache unless it is there already."
   (let ((file (transcripto-whisper-cpp-model-file transcripto-whisper-cpp-itest--model)))
     (unless (or (file-exists-p file)
-                (transcripto-whisper-cpp-itest--download-model)
                 (transcripto-whisper-cpp-itest--download-model))
       (buttercup-fail "Could not download %s" file))))
 

@@ -123,6 +123,44 @@
         (expect (transcripto-menu-test--inapt-p 'transcripto-menu--translate) :to-be t)
         (expect (transcripto-menu-test--inapt-p 'transcripto-menu--captions) :to-be t))))
 
+  (it "starts model, language and cue length unset, so the first press prompts"
+    ;; transient unsets a valued option on the first press and prompts
+    ;; on the second, so the defaults live in the labels, not the value
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (expect (transcripto-menu--default-value)
+              :to-equal '(("--formats=" "srt" "txt") "--captions=uploader"))
+      (let ((transcripto-language "fr")
+            (transcripto-cue-width 30))
+        (let ((text (transcripto-menu-test--render)))
+          (expect text :to-match "\n -m model: large-v3-turbo ")
+          (expect text :to-match "\n -l language: fr ")
+          (expect text :to-match "\n -c cue length: 30\n")))
+      (spy-on 'transient--show)
+      (spy-on 'completing-read :and-return-value "base")
+      (let ((model (seq-find (lambda (obj) (eq (oref obj command) 'transcripto-menu--model-infix))
+                             transient--suffixes)))
+        (expect (oref model value) :to-be nil)
+        (expect (transient-infix-read model) :to-equal "base")
+        (expect (car (spy-calls-args-for 'completing-read 0)) :to-equal "Model: ")
+        (expect (cadr (spy-calls-args-for 'completing-read 0)) :to-contain "base"))))
+
+  (it "comes back from the panel with its values even after a set value exists"
+    ;; `transient-resume' hands the suspended value to `transient-setup'
+    ;; as :value; transient's own prefix class drops it once `C-x s' or
+    ;; `C-x C-k' stored a value on the prototype.
+    (let ((proto (get 'transcripto 'transient--prefix)))
+      (unwind-protect
+          (progn
+            (oset proto value '("--model=small" ("--formats=" "srt" "txt")))
+            (let ((resumed (transient--init-prefix 'transcripto (list :value '("--cue-length=33" ("--formats=" "org")))))
+                  (fresh (transient--init-prefix 'transcripto)))
+              (expect (oref resumed value) :to-equal '("--cue-length=33" ("--formats=" "org")))
+              (expect (oref fresh value) :to-equal '("--model=small" ("--formats=" "srt" "txt")))
+              ;; and C-x C-k in the resumed menu still means the settings' defaults
+              (expect (transient-default-value resumed) :to-equal (transcripto-menu--default-value))))
+        (slot-makeunbound proto 'value))))
+
   (it "shows `transcripto-output-directory' as the write-to default when it is set"
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test--draft "https://x.com/v")
@@ -241,7 +279,30 @@
                   :to-equal '("--after=open" "--after=insert" "--after=copy" "--after=nothing" nil))
           (setq buffer-read-only t)
           (oset obj value "--after=open")
-          (expect (transient-infix-read obj) :to-equal "--after=copy"))))))
+          (expect (transient-infix-read obj) :to-equal "--after=copy")))))
+
+  (it "keeps cycling -a and -e across the refresh that re-reads the prefix value"
+    ;; `:refresh-suffixes' rebuilds the prefix value from the suffixes
+    ;; after every key and extracts each value again through group 1 of
+    ;; `argument-regexp'; a group around the bare choice froze the cycle.
+    (spy-on 'transient--show)
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "https://x.com/v")
+      (transient--init-objects 'transcripto)
+      (let ((values nil))
+        (dolist (command '(transcripto-menu--after transcripto-menu--captions))
+          (let ((cycle nil))
+            (dotimes (_ 5)
+              (let ((obj (seq-find (lambda (obj) (eq (oref obj command) command)) transient--suffixes)))
+                (transient-infix-set obj (transient-infix-read obj)))
+              (oset transient--prefix value (transient--get-extended-value))
+              (transient--init-objects)
+              (push (oref (seq-find (lambda (obj) (eq (oref obj command) command)) transient--suffixes) value)
+                    cycle))
+            (push (nreverse cycle) values)))
+        (expect (nreverse values)
+                :to-equal '(("--after=open" "--after=insert" "--after=copy" "--after=nothing" nil)
+                            ("--captions=any" nil "--captions=off" "--captions=uploader" "--captions=any")))))))
 
 ;;; Actions
 

@@ -210,7 +210,22 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
   (it "displays the log buffer"
     (spy-on 'display-buffer)
     (transcripto-log)
-    (expect 'display-buffer :to-have-been-called-with (transcripto-log-buffer))))
+    (expect 'display-buffer :to-have-been-called-with (transcripto-log-buffer)))
+
+  (it "shows the end of the log, so the window follows the next lines"
+    (let ((window (selected-window))
+          (buffer (transcripto-log-buffer)))
+      (spy-on 'display-buffer :and-return-value window)
+      (transcripto-log-message "one")
+      (transcripto-log-message "two")
+      (with-current-buffer buffer
+        (set-window-buffer window buffer)
+        (goto-char (point-min))
+        (set-window-point window (point-min))
+        (transcripto-log)
+        (expect (window-point window) :to-equal (point-max))
+        (transcripto-log-message "three")
+        (expect (window-point window) :to-equal (point-max))))))
 
 ;;; Normalization
 
@@ -492,6 +507,25 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (expect transcripto--queue :to-be nil)
         (expect (transcripto-busy-p) :to-be nil)
         (expect 'make-process :not :to-have-been-called))))
+
+  (it "refuses an unknown format before queuing anything"
+    (transcripto-queue-test-with-queue dir
+      (let ((job (transcripto-queue-test--job dir "a" :formats '(srt orgsrt))))
+        (expect (transcripto-enqueue (list job))
+                :to-throw 'user-error
+                (list (format "Unknown format orgsrt for %s, use srt, vtt, txt, org"
+                              (abbreviate-file-name (expand-file-name "a.mp4" dir)))))
+        (expect transcripto--queue :to-be nil)
+        (expect 'make-process :not :to-have-been-called))))
+
+  (it "drops a repeated format instead of seeing a job clash with itself"
+    (transcripto-queue-test-with-queue dir
+      (let ((job (transcripto-queue-test--job dir "a" :formats '(txt srt txt))))
+        (transcripto-enqueue (list job))
+        (expect (transcripto-job-formats job) :to-equal '(txt srt))
+        (transcripto-queue-test--drain)
+        (expect (transcripto-job-status job) :to-equal 'done)
+        (expect (mapcar #'car (transcripto-job-outputs job)) :to-equal '(txt srt)))))
 
   (it "lets jobs of the same name write into different directories"
     (transcripto-queue-test-with-queue dir

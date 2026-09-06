@@ -64,18 +64,23 @@ Return the job and its segments as a cons."
                        (expand-file-name "talk.wav" dir) options)))
       (cons job (transcripto-whisper-cpp-parse job)))))
 
-(defun transcripto-whisper-cpp-test--finish (command part file)
-  "Run COMMAND and hand its exit to the download sentinel for PART and FILE."
+(defun transcripto-whisper-cpp-test--finish (command part file &optional retry-url)
+  "Run COMMAND and hand its exit to the download sentinel for PART and FILE.
+RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
   (let ((done nil))
     (make-process :name "transcripto-test"
                   :command command
                   :connection-type 'pipe
                   :filter #'transcripto--process-filter
                   :sentinel (lambda (process event)
-                              (transcripto-whisper-cpp--finish-download process event part file)
+                              (transcripto-whisper-cpp--finish-download
+                               process event part file retry-url)
                               (setq done t)))
     (while (not done)
       (accept-process-output nil 0.1))))
+
+(defconst transcripto-whisper-cpp-test--killed-command '("sh" "-c" "kill -9 $$")
+  "A command that dies by SIGKILL, the way an endpoint agent ends curl.")
 
 ;;; Argv
 
@@ -287,8 +292,13 @@ Return the job and its segments as a cons."
           (expect (transcripto-whisper-cpp-test--value command "--output")
                   :to-equal (expand-file-name "ggml-silero-v5.1.2.bin.part" dir)))))))
 
+(defun transcripto-whisper-cpp-test--clear-log ()
+  "Empty the `*transcripto*' buffer so a spec reads only its own lines."
+  (with-current-buffer (get-buffer-create "*transcripto*")
+    (let ((inhibit-read-only t)) (erase-buffer))))
+
 (describe "transcripto-whisper-cpp--finish-download"
-  (before-each (setq inhibit-message t))
+  (before-each (setq inhibit-message t) (transcripto-whisper-cpp-test--clear-log))
   (after-each (setq inhibit-message nil))
 
   (it "renames the part file after a clean exit and logs it"
@@ -320,7 +330,71 @@ Return the job and its segments as a cons."
          part file)
         (expect (with-current-buffer "*transcripto*" (buffer-string))
                 :to-match (regexp-quote
-                           "download of ggml-x.bin failed (exited abnormally with code 56: curl: (56) The requested URL returned error: 404)"))))))
+                           "download of ggml-x.bin failed (exited abnormally with code 56: curl: (56) The requested URL returned error: 404)")))))
+
+  (it "fetches once more when curl died by a signal and a retry URL is given"
+    (spy-on 'transcripto-whisper-cpp--download)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((part (expand-file-name "ggml-x.bin.part" dir))
+            (file (expand-file-name "ggml-x.bin" dir)))
+        (write-region "half" nil part nil 'silent)
+        (transcripto-whisper-cpp-test--finish
+         transcripto-whisper-cpp-test--killed-command part file "https://x/ggml-x.bin")
+        (expect 'transcripto-whisper-cpp--download
+                :to-have-been-called-with "https://x/ggml-x.bin" file t)
+        (expect (file-exists-p part) :to-be nil)
+        ;; Emacs spells the event "killed: 9" on macOS and "killed" on Linux
+        (expect (with-current-buffer "*transcripto*" (buffer-string))
+                :to-match "download of ggml-x\\.bin died (killed\\(: 9\\)?), retrying once"))))
+
+  (it "asks the user to run the download again when the retry dies too"
+    (spy-on 'transcripto-whisper-cpp--download)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((part (expand-file-name "ggml-x.bin.part" dir))
+            (file (expand-file-name "ggml-x.bin" dir)))
+        (transcripto-whisper-cpp-test--finish
+         transcripto-whisper-cpp-test--killed-command part file)
+        (expect 'transcripto-whisper-cpp--download :not :to-have-been-called)
+        (expect (with-current-buffer "*transcripto*" (buffer-string))
+                :to-match "download of ggml-x\\.bin failed (killed\\(: 9\\)?), run the download again"))))
+
+  (it "leaves a curl error alone even with a retry URL"
+    (spy-on 'transcripto-whisper-cpp--download)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((part (expand-file-name "ggml-x.bin.part" dir))
+            (file (expand-file-name "ggml-x.bin" dir)))
+        (transcripto-whisper-cpp-test--finish '("false") part file "https://x/ggml-x.bin")
+        (expect 'transcripto-whisper-cpp--download :not :to-have-been-called)
+        (expect (with-current-buffer "*transcripto*" (buffer-string))
+                :to-match "download of ggml-x.bin failed (exited abnormally with code 1)\n")))))
+
+(describe "transcripto-whisper-cpp--download"
+  (before-each (setq inhibit-message t) (transcripto-whisper-cpp-test--clear-log))
+  (after-each (setq inhibit-message nil))
+
+  (it "arms the sentinel with the URL for one retry, and not on the retry"
+    (spy-on 'make-process :and-return-value 'fake-process)
+    (spy-on 'transcripto-whisper-cpp--finish-download)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((file (expand-file-name "ggml-x.bin" dir)))
+        (transcripto-whisper-cpp--download "https://x/ggml-x.bin" file)
+        (funcall (plist-get (spy-calls-args-for 'make-process 0) :sentinel) 'first "killed: 9\n")
+        (expect (spy-calls-args-for 'transcripto-whisper-cpp--finish-download 0)
+                :to-equal (list 'first "killed: 9\n" (concat file ".part") file "https://x/ggml-x.bin"))
+        (transcripto-whisper-cpp--download "https://x/ggml-x.bin" file t)
+        (funcall (plist-get (spy-calls-args-for 'make-process 1) :sentinel) 'second "killed: 9\n")
+        (expect (spy-calls-args-for 'transcripto-whisper-cpp--finish-download 1)
+                :to-equal (list 'second "killed: 9\n" (concat file ".part") file nil)))))
+
+  (it "logs the URL for the first attempt only"
+    (spy-on 'make-process :and-return-value 'fake-process)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((file (expand-file-name "ggml-x.bin" dir)))
+        (transcripto-whisper-cpp--download "https://x/ggml-x.bin" file t)
+        (expect (with-current-buffer "*transcripto*" (buffer-string)) :not :to-match "downloading")
+        (transcripto-whisper-cpp--download "https://x/ggml-x.bin" file)
+        (expect (with-current-buffer "*transcripto*" (buffer-string))
+                :to-match "downloading https://x/ggml-x.bin\n")))))
 
 (provide 'transcripto-whisper-cpp-tests)
 ;;; transcripto-whisper-cpp-tests.el ends here

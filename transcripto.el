@@ -597,9 +597,13 @@ The line starts fresh even when process output left the log mid-line."
 
 ;;;###autoload
 (defun transcripto-log ()
-  "Show the transcripto log in another window without selecting it."
+  "Show the end of the transcripto log in another window without selecting it.
+The window starts at the end so that it follows the next lines, wherever
+point was left in the buffer before."
   (interactive)
-  (display-buffer (transcripto-log-buffer)))
+  (let ((buffer (transcripto-log-buffer)))
+    (when-let* ((window (display-buffer buffer)))
+      (set-window-point window (with-current-buffer buffer (point-max))))))
 
 
 ;;;; Normalization
@@ -981,6 +985,20 @@ The log names the files written and, apart, the existing ones kept."
   (transcripto--run-after-action job)
   (transcripto--run-after-job-hook job))
 
+(defun transcripto--check-formats (jobs)
+  "Refuse an unknown format among JOBS with a `user-error' and drop repeats.
+The menu's format reader takes free text, so a typo would otherwise
+fail the job at write time, and a repeated format would make the clash
+check see one job writing the same file twice."
+  (dolist (job jobs)
+    (dolist (format (transcripto--job-formats job))
+      (unless (memq format transcripto-supported-formats)
+        (user-error "Unknown format %s for %s, use %s"
+                    format (transcripto--job-label job)
+                    (mapconcat #'symbol-name transcripto-supported-formats ", "))))
+    (when-let* ((formats (transcripto-job-formats job)))
+      (setf (transcripto-job-formats job) (delete-dups (copy-sequence formats))))))
+
 (defun transcripto--check-output-clash (jobs)
   "Signal a `user-error' when two of JOBS would write the same output file."
   (let ((seen nil))
@@ -1007,11 +1025,11 @@ The log names the files written and, apart, the existing ones kept."
 Every job gets its backend resolved and its option defaults filled in
 by `transcripto--prepare-job'; a job that inserts its transcript
 remembers point in the current buffer.  A backend that cannot run, a
-missing ffmpeg or yt-dlp, a playlist URL, and two jobs writing the same
-file, among JOBS or against the jobs already waiting, are refused with
-a `user-error' before anything is queued.  Finished jobs leave the queue
-here; a draft among JOBS keeps its place, any other job is appended.
-Return JOBS."
+missing ffmpeg or yt-dlp, a playlist URL, an unknown format, and two
+jobs writing the same file, among JOBS or against the jobs already
+waiting, are refused with a `user-error' before anything is queued.
+Finished jobs leave the queue here; a draft among JOBS keeps its place,
+any other job is appended.  Return JOBS."
   (let ((backends (delete-dups (mapcar #'transcripto--prepare-job jobs))))
     (dolist (backend backends)
       (unless (transcripto-backend-usable-p backend)
@@ -1019,6 +1037,7 @@ Return JOBS."
                     (transcripto-backend-name backend))))
     (unless (executable-find transcripto-ffmpeg-program)
       (user-error "%s is not on PATH" transcripto-ffmpeg-program))
+    (transcripto--check-formats jobs)
     (when (seq-some #'transcripto--url-job-p jobs)
       (require 'transcripto-ytdlp)
       (unless (executable-find transcripto-ytdlp-program)

@@ -114,33 +114,48 @@ The VAD model is not a speech model and stays out of the list."
 
 ;;;; Downloads
 
-(defun transcripto-whisper-cpp--finish-download (process event part file)
+(defun transcripto-whisper-cpp--finish-download (process event part file &optional retry-url)
   "Move PART to FILE when PROCESS exited cleanly, else drop PART.
 EVENT is the sentinel's description of the state change.  A partial file
-therefore never passes for a model."
+therefore never passes for a model.  When PROCESS died by a signal and
+RETRY-URL is set, the fetch starts once more from that URL: endpoint
+security agents kill the first curl of a file they have not seen and let
+the next one through."
   (unless (process-live-p process)
-    (if (and (eq (process-status process) 'exit)
+    (let ((name (file-name-nondirectory file))
+          (killed (eq (process-status process) 'signal)))
+      (cond
+       ((and (eq (process-status process) 'exit)
              (zerop (process-exit-status process)))
-        (progn
-          (rename-file part file t)
-          (transcripto-log-message "downloaded %s" file))
-      (when (file-exists-p part) (delete-file part))
-      (transcripto-log-message "download of %s failed (%s%s)"
-                               (file-name-nondirectory file)
-                               (string-trim event)
-                               (if-let* ((line (transcripto--process-last-line process)))
-                                   (concat ": " line)
-                                 "")))))
+        (rename-file part file t)
+        (transcripto-log-message "downloaded %s" file))
+       (t
+        (when (file-exists-p part) (delete-file part))
+        (if (and killed retry-url)
+            (progn
+              (transcripto-log-message "download of %s died (%s), retrying once"
+                                       name (string-trim event))
+              (transcripto-whisper-cpp--download retry-url file t))
+          (transcripto-log-message "download of %s failed (%s%s)%s"
+                                   name
+                                   (string-trim event)
+                                   (if-let* ((line (transcripto--process-last-line process)))
+                                       (concat ": " line)
+                                     "")
+                                   (if killed ", run the download again" ""))))))))
 
-(defun transcripto-whisper-cpp--download (url file)
+(defun transcripto-whisper-cpp--download (url file &optional retrying)
   "Fetch URL into FILE with curl in the background and return the process.
 The model files weigh up to 1.6 GB, so curl streams them straight to disk
 under a `.part' suffix and the sentinel renames the result.  What curl
 prints goes to the end of the `*transcripto*' buffer through the queue's
-filter, so it lands after whatever a running job logged meanwhile."
+filter, so it lands after whatever a running job logged meanwhile.  A
+fetch killed by a signal is started again once; RETRYING marks that
+second attempt, which is not retried."
   (make-directory (file-name-directory file) t)
   (let ((part (concat file ".part")))
-    (transcripto-log-message "downloading %s" url)
+    (unless retrying
+      (transcripto-log-message "downloading %s" url))
     (make-process
      :name "transcripto-download"
      :command (list "curl" "--location" "--fail" "--silent" "--show-error"
@@ -148,7 +163,8 @@ filter, so it lands after whatever a running job logged meanwhile."
      :connection-type 'pipe
      :filter #'transcripto--process-filter
      :sentinel (lambda (process event)
-                 (transcripto-whisper-cpp--finish-download process event part file)))))
+                 (transcripto-whisper-cpp--finish-download
+                  process event part file (unless retrying url))))))
 
 ;;;###autoload
 (defun transcripto-whisper-cpp-download-model (name &optional force)

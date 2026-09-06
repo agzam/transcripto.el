@@ -182,7 +182,8 @@ A group with no children is not shown, so the queue line is a child."
   :prompt "Language (auto or a code): "
   :choices '("auto" "en" "de" "es" "fr" "it" "ja" "pt" "ru" "zh")
   :format " %k %d"
-  :description (lambda (obj) (transcripto-menu--label "language" (oref obj value) "auto")))
+  :description (lambda (obj)
+                 (transcripto-menu--label "language" (oref obj value) transcripto-language)))
 
 (transient-define-infix transcripto-menu--translate ()
   :class 'transient-switch
@@ -221,7 +222,10 @@ A group with no children is not shown, so the queue line is a child."
   :prompt "Characters per subtitle cue: "
   :reader #'transient-read-number-N+
   :format " %k %d"
-  :description (lambda (obj) (transcripto-menu--label "cue length" (oref obj value) "42")))
+  :description (lambda (obj)
+                 (transcripto-menu--label "cue length" (oref obj value)
+                                          (and transcripto-cue-width
+                                               (number-to-string transcripto-cue-width)))))
 
 (transient-define-infix transcripto-menu--formats ()
   :class 'transient-option
@@ -283,7 +287,10 @@ A group with no children is not shown, so the queue line is a child."
   :class 'transcripto-menu-after
   :key "-a"
   :argument-format "--after=%s"
-  :argument-regexp "\\`--after=\\(open\\|insert\\|copy\\|nothing\\)\\'"
+  ;; group 1 must be the whole argument: transient re-reads every infix
+  ;; from it after each key, and the reader compares against the
+  ;; formatted choices
+  :argument-regexp "\\`\\(--after=\\(?:open\\|insert\\|copy\\|nothing\\)\\)\\'"
   :choices '("open" "insert" "copy" "nothing")
   :format " %k %d"
   :description (lambda (obj)
@@ -301,7 +308,7 @@ A group with no children is not shown, so the queue line is a child."
   :class 'transient-switches
   :key "-e"
   :argument-format "--captions=%s"
-  :argument-regexp "\\`--captions=\\(off\\|uploader\\|any\\)\\'"
+  :argument-regexp "\\`\\(--captions=\\(?:off\\|uploader\\|any\\)\\)\\'"
   :choices '("off" "uploader" "any")
   :format " %k %d"
   :inapt-if (lambda () (not (transcripto-menu--has-kind-p 'url)))
@@ -448,13 +455,36 @@ opens its transcript when ARGS name no after-action."
 ;;;; The menu
 
 (defun transcripto-menu--default-value ()
-  "Return the menu's starting arguments from the transcripto settings."
-  (list (concat "--model=" transcripto-whisper-cpp-default-model)
-        (concat "--language=" transcripto-language)
-        (format "--cue-length=%d" (or transcripto-cue-width 42))
-        ;; a multi-value option reads its default as (ARGUMENT . VALUES)
-        (cons "--formats=" (mapcar #'symbol-name transcripto-formats))
-        "--captions=uploader"))
+  "Return the menu's starting arguments from the transcripto settings.
+Model, language and cue length start unset: their labels show the
+setting they fall back to, and transient unsets a valued option on the
+first press instead of prompting, so pre-filling them would make `-m',
+`-l' and `-c' need two presses."
+  (list
+   ;; a multi-value option reads its default as (ARGUMENT . VALUES)
+   (cons "--formats=" (mapcar #'symbol-name transcripto-formats))
+   "--captions=uploader"))
+
+(defclass transcripto-menu-prefix (transient-prefix) ()
+  "The menu's prefix, which a resume brings back with its values.")
+
+(cl-defmethod transient-init-value ((obj transcripto-menu-prefix))
+  "Give OBJ the value handed to `transient-setup', else the usual one.
+`transient-resume' passes the suspended value through `:value', which
+lands in the `default-value' slot next to the menu's default function;
+the parent method ignores it once `transient-set' or `transient-reset'
+has stored a value on the prototype, and the panel round trip would
+lose every unsaved option."
+  (let ((handed (and (slot-boundp obj 'default-value) (oref obj default-value))))
+    (if (and handed (not (functionp handed)))
+        (oset obj value handed)
+      (cl-call-next-method))))
+
+(cl-defmethod transient-default-value ((_obj transcripto-menu-prefix))
+  "Return the defaults from the settings, not the `default-value' slot.
+After a resume that slot carries the suspended value, and
+`transient-reset' would otherwise reset the menu to it."
+  (transcripto-menu--default-value))
 
 (defun transcripto-menu--context-origin (sources)
   "Return (ORIGIN . DROPPED) describing where the context SOURCES came from."
@@ -488,6 +518,7 @@ DROPPED, a count, names the lines that were not sources."
 Opening the menu adds the sources of the context as drafts: the Dired
 marks, the visited media file, the region's lines, a URL at point or
 one on the kill ring.  RET commits the drafts and starts the worker."
+  :class 'transcripto-menu-prefix
   :refresh-suffixes t
   :value #'transcripto-menu--default-value
   [:class transient-column
