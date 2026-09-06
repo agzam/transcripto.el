@@ -2,7 +2,7 @@ EMACS ?= emacs
 ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
 AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
-PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el transcripto-menu.el
+PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el transcripto-menu.el transcripto-embark.el
 
 # Every Emacs invocation runs against a repo-local user-emacs-directory, so
 # nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
@@ -52,6 +52,16 @@ test: $(ELPA_DIR)
 	-l test/transcripto-queue-tests.el \
 	-l test/transcripto-sources-tests.el \
 	-l test/transcripto-menu-tests.el \
+	--funcall buttercup-run
+
+# Embark is a test-only dependency: deps leaves it out so the unit tests prove
+# the package works without it, and this target installs it on demand.
+test-embark: $(ELPA_DIR)
+	$(EMACS_BATCH) \
+	--eval "(unless (package-installed-p 'embark) (package-refresh-contents) (package-install 'embark))"
+	$(EMACS_BATCH) --directory . \
+	--eval "(setq buttercup-stack-frame-style 'omit)" \
+	-l test/transcripto-embark-tests.el \
 	--funcall buttercup-run
 
 # Fetches the tiny.en model into .models on the first run; the specs skip

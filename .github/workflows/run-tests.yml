@@ -34,6 +34,9 @@ jobs:
       - name: Run unit tests
         run: make test
 
+      - name: Run embark tests
+        run: make test-embark
+
       - name: Run integration tests
         run: make test-integration
 
