@@ -36,7 +36,7 @@
   "Run BODY with an empty queue, every program found and the models in DIR."
   (declare (indent 1))
   `(transcripto-menu-test-with-temp-dir ,dir
-     (transcripto-menu-test--touch ,dir "ggml-large-v3-turbo.bin" "ggml-base.bin")
+     (transcripto-menu-test--touch ,dir "ggml-large-v3-turbo.bin" "ggml-base.bin" "ggml-silero-v5.1.2.bin")
      (let ((transcripto--queue nil)
            (transcripto--current nil)
            (transcripto--process nil)
@@ -50,6 +50,8 @@
            (transcripto-formats '(srt txt))
            (transcripto-language "auto")
            (transcripto-cue-width 42)
+           (transcripto-cues 'paragraph)
+           (transcripto-skip-silence t)
            (transient-values nil)
            (inhibit-message t))
        (unwind-protect (progn ,@body)
@@ -68,6 +70,10 @@
   "Return non-nil when the suffix COMMAND of the initialized menu is greyed."
   (oref (seq-find (lambda (obj) (eq (oref obj command) command)) transient--suffixes) inapt))
 
+(defun transcripto-menu-test--value (command)
+  "Return the value of the infix COMMAND of the initialized menu."
+  (oref (seq-find (lambda (obj) (eq (oref obj command) command)) transient--suffixes) value))
+
 (defun transcripto-menu-test--draft (source &rest slots)
   "Add a draft on SOURCE with SLOTS and return it."
   (let ((job (apply #'transcripto-job-for-source source slots)))
@@ -77,8 +83,8 @@
     job))
 
 (defvar transcripto-menu-test--args
-  '("--model=base" "--language=fr" "--translate" "--prompt=Emacs" "--vad"
-    "--cue-length=30" ("--formats=" "srt" "org") "--output=/out/" "--after=copy"
+  '("--model=base" "--language=fr" "--translate" "--vocabulary=/v.txt" "--vad"
+    "--cues=sentence" "--srt" "--org" "--output=/out/" "--after=copy"
     "--overwrite" "--captions=any")
   "Every option set, the way `transient-args' hands them over.")
 
@@ -130,28 +136,63 @@
       (transcripto-menu-test--draft "/media/a.mp4")
       (let ((text (transcripto-menu-test--render)))
         (expect text :to-match "\nRecognition +Output\n")
-        (expect text :to-match "\n -m model: large-v3-turbo +-f formats: srt txt\n")
-        (expect text :to-match "\n -l language: auto +-o write to: next to each file\n")
-        (expect text :to-match "\n -t translate to English (turbo cannot) +-a afterwards: nothing\n")
-        (expect text :to-match "\n -p vocabulary: none +-F overwrite existing\n")
-        (expect text :to-match "\n -s skip silence +-e existing captions: uploader\n")
-        (expect text :to-match "\n -c cue length: 42\n")
+        (expect text :to-match "\n -m model: large-v3-turbo +-o write to: next to each file\n")
+        (expect text :to-match "\n -l language: auto +-a afterwards: open\n")
+        (expect text :to-match "\n -t translate to English (turbo cannot) +-F overwrite existing\n")
+        (expect text :to-match "\n -p vocabulary: none +-e site captions: the uploader's, if any\n")
+        (expect text :to-match "\n -s skip silence\n")
+        (expect text :to-match "\n -c cues: paragraph\n")
+        (expect text :to-match "\nFormats +s srt +v vtt +t txt +o org *\n")
         (expect (transcripto-menu-test--inapt-p 'transcripto-menu--translate) :to-be t)
-        (expect (transcripto-menu-test--inapt-p 'transcripto-menu--captions) :to-be t))))
+        (expect (transcripto-menu-test--inapt-p 'transcripto-menu--captions) :to-be t)
+        (expect (transcripto-menu-test--value 'transcripto-menu--skip-silence) :to-equal "--vad")
+        (expect (mapcar #'transcripto-menu-test--value
+                        '(transcripto-menu--srt transcripto-menu--vtt transcripto-menu--txt transcripto-menu--org))
+                :to-equal '("--srt" nil "--txt" nil)))))
 
-  (it "starts model, language and cue length unset, so the first press prompts"
+  (it "shows the vocabulary file abbreviated in its label"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (let ((proto (get 'transcripto 'transient--prefix)))
+        (unwind-protect
+            (progn
+              (oset proto value (list "--srt" (concat "--vocabulary=" (expand-file-name "jargon.txt" "~"))))
+              (expect (transcripto-menu-test--render) :to-match "\n -p vocabulary: ~/jargon.txt +-e ")
+              (oset proto value (list "--srt" "--vocabulary=/a/rather/long/directory/name/for/the/label/jargon.txt"))
+              (expect (transcripto-menu-test--render) :to-match "\n -p vocabulary: …y/name/for/the/label/jargon.txt +-e "))
+          (slot-makeunbound proto 'value)))))
+
+  (it "greys RET while no format is on"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (let ((transcripto-formats nil))
+        (let ((text (transcripto-menu-test--render)))
+          (expect text :to-match "\n ! no output format is on: press s, v, t or o\n")
+          (expect (transcripto-menu-test--inapt-p 'transcripto-menu-transcribe) :to-be t)))
+      (expect (transcripto-menu-test--render) :not :to-match "\n !")
+      (expect (transcripto-menu-test--inapt-p 'transcripto-menu-transcribe) :to-be nil)))
+
+  (it "starts skip silence off when `transcripto-skip-silence' is off"
+    (transcripto-menu-test-with-setup dir
+      (let ((transcripto-skip-silence nil))
+        (expect (transcripto-menu--default-value)
+                :to-equal '("--srt" "--txt" "--captions=uploader"))
+        (transcripto-menu-test--render)
+        (expect (transcripto-menu-test--value 'transcripto-menu--skip-silence) :to-be nil))))
+
+  (it "starts model, language and cues unset, so the first press prompts"
     ;; transient unsets a valued option on the first press and prompts
     ;; on the second, so the defaults live in the labels, not the value
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test--draft "/media/a.mp4")
       (expect (transcripto-menu--default-value)
-              :to-equal '(("--formats=" "srt" "txt") "--captions=uploader"))
+              :to-equal '("--srt" "--txt" "--vad" "--captions=uploader"))
       (let ((transcripto-language "fr")
-            (transcripto-cue-width 30))
+            (transcripto-cues 'sentence))
         (let ((text (transcripto-menu-test--render)))
           (expect text :to-match "\n -m model: large-v3-turbo ")
           (expect text :to-match "\n -l language: fr ")
-          (expect text :to-match "\n -c cue length: 30\n")))
+          (expect text :to-match "\n -c cues: sentence\n")))
       (spy-on 'transient--show)
       (spy-on 'completing-read :and-return-value "base")
       (let ((model (seq-find (lambda (obj) (eq (oref obj command) 'transcripto-menu--model-infix))
@@ -168,11 +209,11 @@
     (let ((proto (get 'transcripto 'transient--prefix)))
       (unwind-protect
           (progn
-            (oset proto value '("--model=small" ("--formats=" "srt" "txt")))
-            (let ((resumed (transient--init-prefix 'transcripto (list :value '("--cue-length=33" ("--formats=" "org")))))
+            (oset proto value '("--model=small" "--srt" "--txt"))
+            (let ((resumed (transient--init-prefix 'transcripto (list :value '("--cues=sentence" "--org"))))
                   (fresh (transient--init-prefix 'transcripto)))
-              (expect (oref resumed value) :to-equal '("--cue-length=33" ("--formats=" "org")))
-              (expect (oref fresh value) :to-equal '("--model=small" ("--formats=" "srt" "txt")))
+              (expect (oref resumed value) :to-equal '("--cues=sentence" "--org"))
+              (expect (oref fresh value) :to-equal '("--model=small" "--srt" "--txt"))
               ;; and C-x C-k in the resumed menu still means the settings' defaults
               (expect (transient-default-value resumed) :to-equal (transcripto-menu--default-value))))
         (slot-makeunbound proto 'value))))
@@ -190,7 +231,15 @@
         (expect text :to-match "-o write to: /dl/\n")
         (expect text :to-match "-a afterwards: open\n")
         (expect text :to-match " RET transcribe 1 URL ")
-        (expect (transcripto-menu-test--inapt-p 'transcripto-menu--captions) :to-be nil))))
+        (expect (transcripto-menu-test--inapt-p 'transcripto-menu--captions) :to-be nil))
+      (let ((proto (get 'transcripto 'transient--prefix)))
+        (unwind-protect
+            (progn
+              (oset proto value '("--srt" "--captions=any"))
+              (expect (transcripto-menu-test--render) :to-match "-e site captions: any, even auto-generated\n")
+              (oset proto value '("--srt" "--captions=off"))
+              (expect (transcripto-menu-test--render) :to-match "-e site captions: ignored, always transcribe\n"))
+          (slot-makeunbound proto 'value)))))
 
   (it "names the running item and the waiting count"
     (transcripto-menu-test-with-setup dir
@@ -239,7 +288,7 @@
         (expect text :to-match "\n tiny +75 MB  not downloaded\n")
         (expect text :to-match "\n base +142 MB  on disk\n")
         (expect text :to-match "\n large-v3-turbo +1.5 GB  on disk  (default)\n")
-        (expect text :to-match "\n VAD (silero) +885 KB  not downloaded\n")
+        (expect text :to-match "\n VAD (silero) +885 KB  on disk\n")
         (expect text :to-match "\n d download model…    v download VAD model    s set default model…    c set model directory…    o open in Dired"))))
 
   (it "changes the model directory for the session and opens it in Dired"
@@ -271,9 +320,11 @@
         (expect (transcripto-menu-problems)
                 :to-equal '("transcripto-no-such-program is not on PATH"
                             "transcripto-no-such-ffmpeg is not on PATH")))
-      (spy-on 'transcripto-menu--args :and-return-value '("--vad" "--model=base"))
-      (expect (transcripto-menu-problems)
-              :to-equal '("the VAD model for skip silence is not downloaded: press RET or M")))))
+      (spy-on 'transcripto-menu--args :and-return-value '("--vad" "--model=base" "--srt"))
+      (expect (transcripto-menu-problems) :to-be nil)
+      (let ((transcripto-whisper-cpp-vad-model "ggml-nope.bin"))
+        (expect (transcripto-menu-problems)
+                :to-equal '("the VAD model for skip silence is not downloaded: press RET or M"))))))
 
 ;;; From the menu to jobs
 
@@ -283,8 +334,8 @@
       (let ((job (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4")
                                          transcripto-menu-test--args)))
         (expect (transcripto-job-options job)
-                :to-equal '(:model "base" :language "fr" :translate t :prompt "Emacs" :vad t
-                            :max-len 30 :captions any))
+                :to-equal '(:model "base" :language "fr" :translate t :vocabulary-file "/v.txt" :vad t
+                            :cues sentence :captions any))
         (expect (transcripto-job-formats job) :to-equal '(srt org))
         (expect (transcripto-job-destination job) :to-equal "/out/")
         (expect (transcripto-job-after-action job) :to-equal 'copy)
@@ -296,13 +347,14 @@
                                          transcripto-menu-test--args)))
         (expect (transcripto-job-formats job) :to-equal '(vtt)))))
 
-  (it "leaves unset arguments out, with uploader captions and open for a URL"
+  (it "leaves unset arguments out, with uploader captions and open for every source"
     (transcripto-menu-test-with-setup dir
-      (let ((args '("--model=base" ("--formats=" "txt"))))
+      (let ((args '("--model=base" "--txt")))
         (let ((file (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4") args))
               (url (transcripto-menu-apply (transcripto-job-for-url "https://x.com/v") args)))
-          (expect (transcripto-job-options file) :to-equal '(:model "base" :captions uploader))
-          (expect (transcripto-job-after-action file) :to-be nil)
+          ;; :vad nil is explicit: the queue would fill in the setting otherwise
+          (expect (transcripto-job-options file) :to-equal '(:model "base" :vad nil :captions uploader))
+          (expect (transcripto-job-after-action file) :to-equal 'open)
           (expect (transcripto-job-after-action url) :to-equal 'open)
           (expect (transcripto-job-destination url) :to-be nil)
           (expect (transcripto-job-force url) :to-be nil)))))
@@ -310,7 +362,7 @@
   (it "turns captions off and an explicit nothing into no after-action"
     (transcripto-menu-test-with-setup dir
       (let ((job (transcripto-menu-apply (transcripto-job-for-url "https://x.com/v")
-                                         '("--captions=off" "--after=nothing" ("--formats=" "txt")))))
+                                         '("--captions=off" "--after=nothing" "--txt"))))
         (expect (plist-member (transcripto-job-options job) :captions) :to-be nil)
         (expect (transcripto-job-after-action job) :to-be nil)))))
 
@@ -334,7 +386,7 @@
           (oset obj value "--after=open")
           (expect (transient-infix-read obj) :to-equal "--after=copy")))))
 
-  (it "keeps cycling -a and -e across the refresh that re-reads the prefix value"
+  (it "keeps cycling -a, -e and -c across the refresh that re-reads the prefix value"
     ;; `:refresh-suffixes' rebuilds the prefix value from the suffixes
     ;; after every key and extracts each value again through group 1 of
     ;; `argument-regexp'; a group around the bare choice froze the cycle.
@@ -343,7 +395,7 @@
       (transcripto-menu-test--draft "https://x.com/v")
       (transient--init-objects 'transcripto)
       (let ((values nil))
-        (dolist (command '(transcripto-menu--after transcripto-menu--captions))
+        (dolist (command '(transcripto-menu--after transcripto-menu--captions transcripto-menu--cues))
           (let ((cycle nil))
             (dotimes (_ 5)
               (let ((obj (seq-find (lambda (obj) (eq (oref obj command) command)) transient--suffixes)))
@@ -355,7 +407,8 @@
             (push (nreverse cycle) values)))
         (expect (nreverse values)
                 :to-equal '(("--after=open" "--after=insert" "--after=copy" "--after=nothing" nil)
-                            ("--captions=any" nil "--captions=off" "--captions=uploader" "--captions=any")))))))
+                            ("--captions=any" nil "--captions=off" "--captions=uploader" "--captions=any")
+                            ("--cues=segment" "--cues=sentence" "--cues=paragraph" nil "--cues=segment")))))))
 
 ;;; Actions
 

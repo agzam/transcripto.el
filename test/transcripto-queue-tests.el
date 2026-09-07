@@ -207,10 +207,11 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (expect (window-point window) :to-equal 1)))))
 
 (describe "transcripto-log"
-  (it "displays the log buffer"
+  (it "displays the log buffer in another window"
     (spy-on 'display-buffer)
     (transcripto-log)
-    (expect 'display-buffer :to-have-been-called-with (transcripto-log-buffer)))
+    (expect 'display-buffer :to-have-been-called-with
+            (transcripto-log-buffer) '(nil (inhibit-same-window . t))))
 
   (it "shows the end of the log, so the window follows the next lines"
     (let ((window (selected-window))
@@ -307,6 +308,24 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
             (job (transcripto-job-create :backend 'plain)))
         (transcripto--prepare-job job)
         (expect (plist-member (transcripto-job-options job) :max-len) :to-be nil))))
+
+  (it "defaults :vad to `transcripto-skip-silence' for a backend that detects voice"
+    (transcripto-queue-test-with-backend
+      ;; the fake backend lists no vad capability
+      (transcripto-register-backend
+       (transcripto-queue-test--backend :name 'hearing :capabilities '(language max-len vad)))
+      (let ((transcripto-skip-silence t)
+            (on (transcripto-job-create :backend 'hearing))
+            (off (transcripto-job-create :backend 'hearing :options '(:vad nil)))
+            (deaf (transcripto-job-create :backend 'fake)))
+        (mapc #'transcripto--prepare-job (list on off deaf))
+        (expect (plist-get (transcripto-job-options on) :vad) :to-be t)
+        (expect (plist-get (transcripto-job-options off) :vad) :to-be nil)
+        (expect (plist-member (transcripto-job-options deaf) :vad) :to-be nil))
+      (let ((transcripto-skip-silence nil)
+            (job (transcripto-job-create :backend 'hearing)))
+        (transcripto--prepare-job job)
+        (expect (plist-member (transcripto-job-options job) :vad) :to-be nil))))
 
   (it "fills in the default backend name"
     (transcripto-queue-test-with-backend
@@ -427,6 +446,17 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
                                                 (expand-file-name "a.srt" dir))))
         (expect (transcripto-queue-test--log)
                 :not :to-match (regexp-quote (format "wrote %s, " (expand-file-name "a.srt" dir)))))))
+
+  (it "shows the log in another window once the jobs are queued"
+    (transcripto-queue-test-with-queue dir
+      (spy-on 'display-buffer)
+      (expect (transcripto-enqueue (list (transcripto-queue-test--job dir "a" :backend 'nope)))
+              :to-throw 'user-error)
+      (expect 'display-buffer :not :to-have-been-called)
+      (transcripto-enqueue (list (transcripto-queue-test--job dir "a")))
+      (expect 'display-buffer :to-have-been-called-with
+              (transcripto-log-buffer) '(nil (inhibit-same-window . t)))
+      (transcripto-queue-test--drain)))
 
   (it "appends to a running queue"
     (transcripto-queue-test-with-queue dir
@@ -850,7 +880,8 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
           (expect log :to-match "^  fake .*a\\.wav$")
           (expect log :to-match (format "^  writes %sa\\.srt, %sa\\.txt$"
                                         (regexp-quote dir) (regexp-quote dir))))
-        (expect 'display-buffer :to-have-been-called-with (transcripto-log-buffer)))))
+        (expect 'display-buffer :to-have-been-called-with
+                (transcripto-log-buffer) '(nil (inhibit-same-window . t))))))
 
   (it "reports a job it would skip"
     (transcripto-queue-test-with-queue dir
@@ -871,7 +902,8 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (transcripto-enqueue (list job))
         (transcripto-queue-test--drain)
         (unwind-protect
-            (let ((args (spy-calls-args-for 'display-buffer 0)))
+            ;; call 0 shows the log when the job is queued
+            (let ((args (spy-calls-args-for 'display-buffer 1)))
               (expect (buffer-file-name (car args)) :to-equal txt)
               (expect (cadr args) :to-equal '(nil (inhibit-same-window . t))))
           (when-let* ((buffer (get-file-buffer txt)))
@@ -885,7 +917,7 @@ Every command the queue starts is replaced by `true' unless BODY rebinds
         (transcripto-enqueue (list job))
         (transcripto-queue-test--drain)
         (unwind-protect
-            (expect (buffer-file-name (car (spy-calls-args-for 'display-buffer 0)))
+            (expect (buffer-file-name (car (spy-calls-args-for 'display-buffer 1)))
                     :to-equal srt)
           (when-let* ((buffer (get-file-buffer srt)))
             (kill-buffer buffer))))))

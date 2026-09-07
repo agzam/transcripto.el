@@ -238,6 +238,8 @@ A name with a directory part gets that directory created."
                   :to-equal `((:type file :path ,a) (:type file :path ,c) (:type url :url "https://x.com/v")))
           (expect (mapcar #'transcripto-job-formats jobs) :to-equal '((org) (org) (org)))
           (expect (mapcar #'transcripto-job-name jobs) :to-equal '("n" "n" "n"))
+          ;; a script opens nothing unless it asks, unlike the menu
+          (expect (mapcar #'transcripto-job-after-action jobs) :to-equal '(nil nil nil))
           (expect (featurep 'transcripto-whisper-cpp) :to-be t))))))
 
 (provide 'transcripto-sources-tests)

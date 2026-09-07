@@ -87,9 +87,30 @@ Each symbol must be a member of `transcripto-supported-formats'."
 Set to nil, or to a value below one, to leave cue text on a single line."
   :type '(choice (const :tag "No wrapping" nil) integer))
 
+(defcustom transcripto-cues 'paragraph
+  "What one subtitle cue holds in the srt and vtt outputs.
+`segment' keeps the cues the backend produced, a few seconds each, the
+shape a video upload wants.  `sentence' joins them at sentence ends and
+`paragraph' groups the sentences by the pauses of
+`transcripto-paragraph-gap-seconds', the shape reading next to the
+video wants.  A job's `:cues' option overrides this."
+  :type '(choice (const segment) (const sentence) (const paragraph)))
+
+(defcustom transcripto-max-cue-seconds 30
+  "Longest cue, in seconds, the `paragraph' unit of `transcripto-cues' makes.
+Talk without pauses would otherwise land in one cue, so a paragraph
+running longer is cut between sentences.  Nil sets no limit."
+  :type '(choice (const :tag "No limit" nil) number))
+
 (defcustom transcripto-language "auto"
   "Language code passed to the backend, or \"auto\" to detect it."
   :type 'string)
+
+(defcustom transcripto-skip-silence t
+  "Whether the backend leaves silent stretches out of the recognition.
+Voice activity detection keeps the model from inventing text for
+silence; a job with its own `:vad' option, even nil, is left alone."
+  :type 'boolean)
 
 (defcustom transcripto-skip-existing t
   "Whether to keep an output file that already exists.
@@ -134,9 +155,10 @@ START-MS and END-MS are milliseconds from the start of the media."
   "One unit of work: a single source through a single backend.
 SOURCE is a plist with `:type' (`file' or `url'), `:path' or `:url' and
 an optional `:title'.  OPTIONS is a plist of recognition settings
-\(`:model', `:language', `:translate', `:prompt', `:vad', `:offset',
-`:duration', `:max-len') plus `:captions', `uploader' or `any', which
-lets a URL source use the captions its site already has.  NAME is an
+\(`:model', `:language', `:translate', `:vocabulary-file', `:prompt',
+`:vad', `:offset', `:duration', `:max-len'), `:cues' for the subtitle
+writers, and `:captions', `uploader' or `any', which lets a URL source
+use the captions its site already has.  NAME is an
 explicit output base name; nil derives one from the source.
 AFTER-ACTION is nil, `open', `insert' or `copy'; MARKER is where an
 insert lands, captured by `transcripto-enqueue'.  FORCE rewrites outputs
@@ -350,12 +372,54 @@ Return TEXT unchanged when WIDTH is nil or below one."
       (unless (string-empty-p current) (push current lines))
       (string-join (nreverse lines) "\n"))))
 
-(defun transcripto--cue-segments (segments)
-  "Return SEGMENTS without the ones carrying no text."
-  (seq-remove #'transcripto--blank-segment-p segments))
+(defun transcripto--paragraph-segment (paragraph)
+  "Return the segments of PARAGRAPH as one, from the first start to the last end."
+  (transcripto-segment-create
+   :start-ms (transcripto-segment-start-ms (car paragraph))
+   :end-ms (transcripto-segment-end-ms (car (last paragraph)))
+   :text (transcripto--join-text (mapcar #'transcripto-segment-text paragraph))))
 
-(defun transcripto--render-srt (segments)
-  "Render SEGMENTS as a SubRip (srt) document."
+(defun transcripto--split-paragraph (sentences max-seconds)
+  "Split SENTENCES into stretches no longer than MAX-SECONDS, between sentences.
+A sentence longer than that on its own is kept whole; a nil MAX-SECONDS
+keeps SENTENCES as one stretch."
+  (if (null max-seconds)
+      (list sentences)
+    (let ((max-ms (round (* 1000 max-seconds)))
+          (runs nil) (run nil) (start nil))
+      (dolist (sentence sentences)
+        (when (and run (< max-ms (- (transcripto-segment-end-ms sentence) start)))
+          (push (nreverse run) runs)
+          (setq run nil start nil))
+        (unless start (setq start (transcripto-segment-start-ms sentence)))
+        (push sentence run))
+      (when run (push (nreverse run) runs))
+      (nreverse runs))))
+
+(defun transcripto-cue-segments (segments unit)
+  "Return SEGMENTS as cues of UNIT: `segment', `sentence' or `paragraph'.
+Blank segments are dropped; a merged cue runs from the start of its
+first segment to the end of its last.  A paragraph cue is cut between
+sentences once it would run longer than `transcripto-max-cue-seconds'."
+  (pcase unit
+    ('segment (seq-remove #'transcripto--blank-segment-p segments))
+    ('sentence (transcripto-merge-segments segments))
+    ('paragraph (mapcar #'transcripto--paragraph-segment
+                        (seq-mapcat (lambda (paragraph)
+                                      (transcripto--split-paragraph
+                                       paragraph transcripto-max-cue-seconds))
+                                    (transcripto-group-paragraphs
+                                     (transcripto-merge-segments segments)))))
+    (_ (error "Unknown cue unit: %S" unit))))
+
+(defun transcripto--cue-segments (segments &optional job)
+  "Return SEGMENTS as the cues JOB asks for, or `transcripto-cues' by default."
+  (transcripto-cue-segments
+   segments
+   (or (and job (plist-get (transcripto-job-options job) :cues)) transcripto-cues)))
+
+(defun transcripto--render-srt (segments &optional job)
+  "Render SEGMENTS as a SubRip (srt) document with the cues JOB asks for."
   (let ((index 0))
     (mapconcat
      (lambda (segment)
@@ -366,11 +430,11 @@ Return TEXT unchanged when WIDTH is nil or below one."
                (transcripto--format-timestamp (transcripto-segment-end-ms segment) ",")
                (transcripto--wrap-text (string-trim (transcripto-segment-text segment))
                                        transcripto-cue-width)))
-     (transcripto--cue-segments segments)
+     (transcripto--cue-segments segments job)
      "\n")))
 
-(defun transcripto--render-vtt (segments)
-  "Render SEGMENTS as a WebVTT document."
+(defun transcripto--render-vtt (segments &optional job)
+  "Render SEGMENTS as a WebVTT document with the cues JOB asks for."
   (concat "WEBVTT\n\n"
           (mapconcat
            (lambda (segment)
@@ -379,7 +443,7 @@ Return TEXT unchanged when WIDTH is nil or below one."
                      (transcripto--format-timestamp (transcripto-segment-end-ms segment) ".")
                      (transcripto--wrap-text (string-trim (transcripto-segment-text segment))
                                              transcripto-cue-width)))
-           (transcripto--cue-segments segments)
+           (transcripto--cue-segments segments job)
            "\n")))
 
 (defun transcripto--render-txt (segments)
@@ -449,10 +513,11 @@ source a plain HH:MM:SS stamp."
 (defun transcripto-render (format segments &optional job)
   "Return SEGMENTS rendered as FORMAT for JOB.
 FORMAT is one of `transcripto-supported-formats'.  JOB supplies the
-title and the source of an Org transcript."
+cue unit of a subtitle file and the title and source of an Org
+transcript."
   (pcase format
-    ('srt (transcripto--render-srt segments))
-    ('vtt (transcripto--render-vtt segments))
+    ('srt (transcripto--render-srt segments job))
+    ('vtt (transcripto--render-vtt segments job))
     ('txt (transcripto--render-txt segments))
     ('org (transcripto--render-org segments job))
     (_ (error "Unknown transcript format: %S" format))))
@@ -602,7 +667,7 @@ The window starts at the end so that it follows the next lines, wherever
 point was left in the buffer before."
   (interactive)
   (let ((buffer (transcripto-log-buffer)))
-    (when-let* ((window (display-buffer buffer)))
+    (when-let* ((window (display-buffer buffer '(nil (inhibit-same-window . t)))))
       (set-window-point window (with-current-buffer buffer (point-max))))))
 
 
@@ -720,7 +785,8 @@ touched, so a wav the caller supplied stays where it is."
   "Resolve the backend of JOB, fill in option defaults and return the backend.
 When the backend cuts cues to a length, `:max-len' defaults to
 `transcripto-cue-width' so cues end where the subtitle writers would
-wrap them; an explicit `:max-len', even nil, is kept."
+wrap them; when it detects voice activity, `:vad' defaults to
+`transcripto-skip-silence'.  An explicit option, even nil, is kept."
   (let* ((name (or (transcripto-job-backend job) transcripto-backend))
          (backend (or (transcripto-get-backend name)
                       (user-error "No transcription backend called %s" name))))
@@ -731,6 +797,11 @@ wrap them; an explicit `:max-len', even nil, is kept."
                (not (plist-member (transcripto-job-options job) :max-len)))
       (setf (transcripto-job-options job)
             (plist-put (transcripto-job-options job) :max-len transcripto-cue-width)))
+    (when (and transcripto-skip-silence
+               (transcripto-backend-supports-p backend 'vad)
+               (not (plist-member (transcripto-job-options job) :vad)))
+      (setf (transcripto-job-options job)
+            (plist-put (transcripto-job-options job) :vad t)))
     backend))
 
 (defun transcripto--skip-job-p (job)
@@ -1029,7 +1100,8 @@ missing ffmpeg or yt-dlp, a playlist URL, an unknown format, and two
 jobs writing the same file, among JOBS or against the jobs already
 waiting, are refused with a `user-error' before anything is queued.
 Finished jobs leave the queue here; a draft among JOBS keeps its place,
-any other job is appended.  Return JOBS."
+any other job is appended.  The log is shown in another window, so a
+run started from anywhere can be watched.  Return JOBS."
   (let ((backends (delete-dups (mapcar #'transcripto--prepare-job jobs))))
     (dolist (backend backends)
       (unless (transcripto-backend-usable-p backend)
@@ -1061,6 +1133,7 @@ any other job is appended.  Return JOBS."
         (setq transcripto--queue (append transcripto--queue (list job)))))
     (transcripto-log-message "queued %d job%s" (length jobs)
                              (if (= 1 (length jobs)) "" "s"))
+    (transcripto-log)
     (if transcripto--current
         (transcripto--queue-changed)
       (transcripto--start-next))
@@ -1320,7 +1393,9 @@ empty answer."
 SLOTS are `transcripto-job' slots applied to every job (`:formats',
 `:destination', `:after-action', `:force', `:options', `:backend',
 `:name'); unset ones take the defaults.  This is the entry point for
-scripts; `transcripto' opens the menu instead.  Return the jobs."
+scripts, so unlike the menu it opens no transcript unless
+`:after-action' asks for it; `transcripto' opens the menu instead.
+Return the jobs."
   (require 'transcripto-whisper-cpp)
   (transcripto-enqueue
    (apply #'transcripto-jobs-for-sources (transcripto-expand-sources sources) slots)))

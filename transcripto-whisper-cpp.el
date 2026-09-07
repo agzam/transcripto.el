@@ -59,6 +59,16 @@ A relative name is looked up in `transcripto-whisper-cpp-model-directory'."
   :type 'string
   :group 'transcripto)
 
+(defcustom transcripto-whisper-cpp-default-prompt "Hello, and welcome. Let's get started."
+  "Cased and punctuated text that primes the writing style of every run.
+whisper decodes each window with the previous window's text as context,
+so a start without punctuation perpetuates itself for hours; a prompt
+in the wanted style sets the first window right and the rest follows.
+A job's vocabulary, from its `:vocabulary-file' and `:prompt' options,
+goes ahead of it.  Nil or an empty string turns the priming off."
+  :type '(choice (const :tag "None" nil) string)
+  :group 'transcripto)
+
 (defcustom transcripto-whisper-cpp-extra-arguments nil
   "Arguments appended to every whisper-cli command, one string each.
 The place for threads, processors, no-GPU and the like, for example
@@ -206,16 +216,38 @@ whisper-cli appends the extension itself, so the base carries none."
   "Return the language code JOB asks for, or `transcripto-language'."
   (or (plist-get (transcripto-job-options job) :language) transcripto-language))
 
+(defun transcripto-whisper-cpp--vocabulary (job)
+  "Return the contents of the `:vocabulary-file' of JOB as one line, or nil."
+  (and-let* ((file (plist-get (transcripto-job-options job) :vocabulary-file)))
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name file))
+      (transcripto--join-text (list (buffer-string))))))
+
+(defun transcripto-whisper-cpp--prompt (job)
+  "Return the initial prompt for JOB, or nil when there is nothing to say.
+The vocabulary of JOB, the contents of its `:vocabulary-file' and then
+its `:prompt', comes first and `transcripto-whisper-cpp-default-prompt'
+last: whisper keeps the tail of a prompt longer than its limit and
+continues from it, so the style prompt is the part that must survive
+and be nearest to the speech.  Blank parts are left out."
+  (let ((parts (seq-remove (lambda (part) (or (null part) (string-blank-p part)))
+                           (list (transcripto-whisper-cpp--vocabulary job)
+                                 (plist-get (transcripto-job-options job) :prompt)
+                                 transcripto-whisper-cpp-default-prompt))))
+    (and parts (mapconcat #'string-trim parts " "))))
+
 (defun transcripto-whisper-cpp-command (job wav)
   "Return the whisper-cli argv that transcribes WAV for JOB.
 Options come from the options plist of JOB: `:model' (a name from the
-model directory), `:language', `:translate', `:prompt', `:vad', `:offset'
-and `:duration' in milliseconds, and `:max-len' in characters.  The JSON
+model directory), `:language', `:translate', `:vocabulary-file' and
+`:prompt' (both ahead of `transcripto-whisper-cpp-default-prompt'),
+`:vad', `:offset' and `:duration' in milliseconds, and `:max-len' in
+characters.  The JSON
 result lands next to WAV, where `transcripto-whisper-cpp-parse' reads it.
 `transcripto-whisper-cpp-extra-arguments' come last."
   (let* ((options (transcripto-job-options job))
          (model (or (plist-get options :model) transcripto-whisper-cpp-default-model))
-         (prompt (plist-get options :prompt))
+         (prompt (transcripto-whisper-cpp--prompt job))
          (offset (plist-get options :offset))
          (duration (plist-get options :duration))
          (max-len (plist-get options :max-len)))

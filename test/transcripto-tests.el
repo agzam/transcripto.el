@@ -156,13 +156,56 @@
 
 ;;; Writers
 
+(defvar transcripto-test--talk
+  (transcripto-test--segments
+   '(0 1000 "Hello there")
+   '(1000 2000 "friend.")
+   '(2500 3500 "How are you?")
+   '(10000 11000 "New paragraph here."))
+  "Cue-sized segments: two sentences close together, one after a pause.")
+
+(describe "transcripto-cue-segments"
+  (it "keeps the segments as they are, minus blank ones"
+    (expect (transcripto-test--tuples
+             (transcripto-cue-segments (append transcripto-test--talk
+                                               (transcripto-test--segments '(11000 12000 " ")))
+                                       'segment))
+            :to-equal '((0 1000 "Hello there") (1000 2000 "friend.")
+                        (2500 3500 "How are you?") (10000 11000 "New paragraph here."))))
+
+  (it "joins them into sentences"
+    (expect (transcripto-test--tuples (transcripto-cue-segments transcripto-test--talk 'sentence))
+            :to-equal '((0 2000 "Hello there friend.") (2500 3500 "How are you?")
+                        (10000 11000 "New paragraph here."))))
+
+  (it "joins them into paragraphs spanning the first start to the last end"
+    (expect (transcripto-test--tuples (transcripto-cue-segments transcripto-test--talk 'paragraph))
+            :to-equal '((0 3500 "Hello there friend. How are you?")
+                        (10000 11000 "New paragraph here."))))
+
+  (it "cuts a paragraph between sentences once it runs past `transcripto-max-cue-seconds'"
+    (let ((long (transcripto-test--segments
+                 '(0 12000 "One.") '(12000 24000 "Two.") '(24000 36000 "Three.")
+                 '(36000 70000 "Four, a long one.") '(70000 72000 "Five."))))
+      (let ((transcripto-max-cue-seconds 30))
+        (expect (transcripto-test--tuples (transcripto-cue-segments long 'paragraph))
+                :to-equal '((0 24000 "One. Two.") (24000 36000 "Three.")
+                            (36000 70000 "Four, a long one.") (70000 72000 "Five."))))
+      (let ((transcripto-max-cue-seconds nil))
+        (expect (transcripto-test--tuples (transcripto-cue-segments long 'paragraph))
+                :to-equal '((0 72000 "One. Two. Three. Four, a long one. Five."))))))
+
+  (it "rejects an unknown unit"
+    (expect (transcripto-cue-segments transcripto-test--talk 'word) :to-throw 'error)))
+
 (describe "transcripto-render srt"
   (it "numbers cues and separates them with a blank line"
-    (expect (transcripto-render
-             'srt (transcripto-test--segments '(0 1500 "Hello there.") '(2000 3000 "Bye.")))
-            :to-equal (concat "1\n00:00:00,000 --> 00:00:01,500\nHello there.\n"
-                              "\n"
-                              "2\n00:00:02,000 --> 00:00:03,000\nBye.\n")))
+    (let ((transcripto-cues 'segment))
+      (expect (transcripto-render
+               'srt (transcripto-test--segments '(0 1500 "Hello there.") '(2000 3000 "Bye.")))
+              :to-equal (concat "1\n00:00:00,000 --> 00:00:01,500\nHello there.\n"
+                                "\n"
+                                "2\n00:00:02,000 --> 00:00:03,000\nBye.\n"))))
 
   (it "wraps cue text at `transcripto-cue-width'"
     (let ((transcripto-cue-width 10))
@@ -180,18 +223,46 @@
               :to-equal "1\n00:00:00,000 --> 00:00:01,000\none two three four\n")))
 
   (it "skips blank cues"
-    (expect (transcripto-render
-             'srt (transcripto-test--segments '(0 1000 " ") '(1000 2000 "Only one.")))
-            :to-equal "1\n00:00:01,000 --> 00:00:02,000\nOnly one.\n")))
+    (let ((transcripto-cues 'segment))
+      (expect (transcripto-render
+               'srt (transcripto-test--segments '(0 1000 " ") '(1000 2000 "Only one.")))
+              :to-equal "1\n00:00:01,000 --> 00:00:02,000\nOnly one.\n")))
+
+  (it "holds a paragraph per cue by default, wrapped at the cue width"
+    (let ((transcripto-cues 'paragraph)
+          (transcripto-cue-width 20))
+      (expect (transcripto-render 'srt transcripto-test--talk)
+              :to-equal (concat "1\n00:00:00,000 --> 00:00:03,500\nHello there friend.\nHow are you?\n"
+                                "\n"
+                                "2\n00:00:10,000 --> 00:00:11,000\nNew paragraph here.\n"))))
+
+  (it "lets the `:cues' option of the job choose the unit"
+    (let ((transcripto-cues 'paragraph))
+      (expect (transcripto-render 'srt transcripto-test--talk
+                                  (transcripto-test--file-job :options '(:cues sentence)))
+              :to-equal (concat "1\n00:00:00,000 --> 00:00:02,000\nHello there friend.\n"
+                                "\n"
+                                "2\n00:00:02,500 --> 00:00:03,500\nHow are you?\n"
+                                "\n"
+                                "3\n00:00:10,000 --> 00:00:11,000\nNew paragraph here.\n")))))
 
 (describe "transcripto-render vtt"
   (it "writes the WEBVTT header and dot separators"
-    (expect (transcripto-render
-             'vtt (transcripto-test--segments '(0 1500 "Hello there.") '(2000 3000 "Bye.")))
+    (let ((transcripto-cues 'segment))
+      (expect (transcripto-render
+               'vtt (transcripto-test--segments '(0 1500 "Hello there.") '(2000 3000 "Bye.")))
+              :to-equal (concat "WEBVTT\n\n"
+                                "00:00:00.000 --> 00:00:01.500\nHello there.\n"
+                                "\n"
+                                "00:00:02.000 --> 00:00:03.000\nBye.\n"))))
+
+  (it "holds the cues of the job's unit like srt"
+    (expect (transcripto-render 'vtt transcripto-test--talk
+                                (transcripto-test--file-job :options '(:cues paragraph)))
             :to-equal (concat "WEBVTT\n\n"
-                              "00:00:00.000 --> 00:00:01.500\nHello there.\n"
+                              "00:00:00.000 --> 00:00:03.500\nHello there friend. How are you?\n"
                               "\n"
-                              "00:00:02.000 --> 00:00:03.000\nBye.\n"))))
+                              "00:00:10.000 --> 00:00:11.000\nNew paragraph here.\n"))))
 
 (describe "transcripto-render txt"
   (it "writes one paragraph per line"

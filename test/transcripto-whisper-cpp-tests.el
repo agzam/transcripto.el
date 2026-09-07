@@ -37,7 +37,8 @@
   (let ((transcripto-whisper-cpp-program "whisper-cli")
         (transcripto-whisper-cpp-model-directory "/models")
         (transcripto-whisper-cpp-default-model "large-v3-turbo")
-        (transcripto-whisper-cpp-vad-model "ggml-silero-v5.1.2.bin"))
+        (transcripto-whisper-cpp-vad-model "ggml-silero-v5.1.2.bin")
+        (transcripto-whisper-cpp-default-prompt "Hello, and welcome. Let's get started."))
     (transcripto-whisper-cpp-command
      (apply #'transcripto-whisper-cpp-test--job "/tmp/media/talk.wav" options)
      "/tmp/media/talk.wav")))
@@ -85,13 +86,14 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
 ;;; Argv
 
 (describe "transcripto-whisper-cpp-command"
-  (it "names the program, model, wav and language, then the fixed output flags"
+  (it "names the program, model, wav, language and style prompt, then the fixed output flags"
     (let ((transcripto-language "auto"))
       (expect (transcripto-whisper-cpp-test--argv)
               :to-equal '("whisper-cli"
                           "-m" "/models/ggml-large-v3-turbo.bin"
                           "-f" "/tmp/media/talk.wav"
                           "-l" "auto"
+                          "--prompt" "Hello, and welcome. Let's get started."
                           "-sow" "-oj" "-of" "/tmp/media/talk" "-pp"))))
 
   (it "takes the model and language of the job"
@@ -113,11 +115,43 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
     (let ((transcripto-whisper-cpp-extra-arguments '("-t" "8" "-ng")))
       (expect (last (transcripto-whisper-cpp-test--argv) 4) :to-equal '("-pp" "-t" "8" "-ng"))))
 
-  (it "passes the vocabulary prompt"
+  (it "puts the vocabulary ahead of the style prompt"
     (expect (transcripto-whisper-cpp-test--value
-             (transcripto-whisper-cpp-test--argv :prompt "Emacs, Elisp, transient")
+             (transcripto-whisper-cpp-test--argv :prompt "Emacs, Elisp, transient.")
              "--prompt")
-            :to-equal "Emacs, Elisp, transient"))
+            :to-equal "Emacs, Elisp, transient. Hello, and welcome. Let's get started.")
+    (expect (transcripto-whisper-cpp-test--value
+             (transcripto-whisper-cpp-test--argv :prompt " \n")
+             "--prompt")
+            :to-equal "Hello, and welcome. Let's get started."))
+
+  (it "reads the vocabulary file as one line, ahead of the prompt text"
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((file (expand-file-name "vocabulary.txt" dir)))
+        (with-temp-file file (insert "Emacs\nElisp,  transient.\n\nMagit.\n"))
+        (expect (transcripto-whisper-cpp-test--value
+                 (transcripto-whisper-cpp-test--argv :vocabulary-file file :prompt "GPTel.")
+                 "--prompt")
+                :to-equal "Emacs Elisp, transient. Magit. GPTel. Hello, and welcome. Let's get started."))))
+
+  (it "fails on a vocabulary file that is missing"
+    (expect (transcripto-whisper-cpp-test--argv :vocabulary-file "/nowhere/vocabulary.txt")
+            :to-throw 'file-missing))
+
+  (it "passes the vocabulary alone, or no prompt at all, when the style prompt is off"
+    ;; the helper pins the default prompt, so the command is called directly
+    (let ((transcripto-whisper-cpp-model-directory "/models")
+          (wav "/tmp/media/talk.wav"))
+      (dolist (off '(nil ""))
+        (let ((transcripto-whisper-cpp-default-prompt off))
+          (expect (member "--prompt" (transcripto-whisper-cpp-command
+                                      (transcripto-whisper-cpp-test--job wav) wav))
+                  :to-be nil)
+          (expect (transcripto-whisper-cpp-test--value
+                   (transcripto-whisper-cpp-command
+                    (transcripto-whisper-cpp-test--job wav :prompt "Emacs") wav)
+                   "--prompt")
+                  :to-equal "Emacs")))))
 
   (it "turns VAD on with the model file"
     (let ((argv (transcripto-whisper-cpp-test--argv :vad t)))

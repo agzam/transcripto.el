@@ -81,8 +81,8 @@ The current model's file and, with skip silence on, the VAD model."
 (defun transcripto-menu-problems ()
   "Return the obstacles to transcribing, one string each, or nil.
 Checked: whisper-cli and ffmpeg on PATH, yt-dlp when a URL is drafted,
-the model file of the current model, the VAD model when skip silence is
-on."
+at least one format on, the model file of the current model, the VAD
+model when skip silence is on."
   (delq nil
         (append
          (list
@@ -92,7 +92,9 @@ on."
             (format "%s is not on PATH" transcripto-ffmpeg-program))
           (when (and (transcripto-menu--has-kind-p 'url)
                      (not (executable-find transcripto-ytdlp-program)))
-            (format "%s is not on PATH, URL sources need it" transcripto-ytdlp-program)))
+            (format "%s is not on PATH, URL sources need it" transcripto-ytdlp-program))
+          (unless (transcripto-menu--formats (transcripto-menu--args))
+            "no output format is on: press s, v, t or o"))
          (mapcar (lambda (missing) (concat missing ": press RET or M"))
                  (transcripto-menu--missing-models)))))
 
@@ -163,6 +165,14 @@ A group with no children is not shown, so the queue line is a child."
               (propertize value 'face 'transient-value)
             (propertize (or default "none") 'face 'transient-inactive-value))))
 
+(defun transcripto-menu--tail (string width)
+  "Return the last WIDTH columns of STRING behind an ellipsis when it is longer.
+A file name is told apart by its end, not its start."
+  (if (<= (string-width string) width)
+      string
+    (concat "…" (truncate-string-to-width string (string-width string)
+                                          (- (string-width string) (1- width))))))
+
 (defun transcripto-menu--switch-label (obj label)
   "Render the switch LABEL of OBJ, lit when it is on."
   (if (oref obj value) (propertize label 'face 'transient-value) label))
@@ -212,16 +222,17 @@ A group with no children is not shown, so the queue line is a child."
                                "translate to English (turbo cannot)")
                               (t "translate to English"))))))
 
-(transient-define-infix transcripto-menu--prompt ()
+(transient-define-infix transcripto-menu--vocabulary ()
   :class 'transient-option
-  :key "-p" :argument "--prompt="
-  :prompt "Names and jargon whisper should spell right: "
+  :key "-p" :argument "--vocabulary="
+  :prompt "File with names and jargon whisper should spell right: "
+  :reader #'transient-read-existing-file
   :format " %k %d"
   :description (lambda (obj)
                  (transcripto-menu--label
                   "vocabulary"
                   (and-let* ((value (oref obj value)))
-                    (truncate-string-to-width value 24 nil nil "…")))))
+                    (transcripto-menu--tail (abbreviate-file-name value) 32)))))
 
 (transient-define-infix transcripto-menu--skip-silence ()
   :class 'transient-switch
@@ -229,28 +240,47 @@ A group with no children is not shown, so the queue line is a child."
   :format " %k %d"
   :description (lambda (obj) (transcripto-menu--switch-label obj "skip silence")))
 
-(transient-define-infix transcripto-menu--cue-length ()
-  :class 'transient-option
-  :key "-c" :argument "--cue-length="
-  :prompt "Characters per subtitle cue: "
-  :reader #'transient-read-number-N+
+(transient-define-infix transcripto-menu--cues ()
+  :class 'transient-switches
+  :key "-c"
+  :argument-format "--cues=%s"
+  :argument-regexp "\\`\\(--cues=\\(?:segment\\|sentence\\|paragraph\\)\\)\\'"
+  :choices '("segment" "sentence" "paragraph")
   :format " %k %d"
   :description (lambda (obj)
-                 (transcripto-menu--label "cue length" (oref obj value)
-                                          (and transcripto-cue-width
-                                               (number-to-string transcripto-cue-width)))))
+                 (transcripto-menu--label "cues" (transcripto-menu--choice-value obj)
+                                          (symbol-name transcripto-cues))))
 
-(transient-define-infix transcripto-menu--formats ()
-  :class 'transient-option
-  :key "-f" :argument "--formats="
-  :prompt "Formats: "
-  :multi-value t
-  :choices '("srt" "vtt" "txt" "org")
+;; One switch per format, on a row of their own: the state of all four
+;; stays visible and one key toggles one of them.
+(transient-define-infix transcripto-menu--srt ()
+  :class 'transient-switch
+  :key "s" :argument "--srt"
   :format " %k %d"
-  :description (lambda (obj)
-                 (transcripto-menu--label
-                  "formats"
-                  (and-let* ((value (oref obj value))) (string-join value " ")))))
+  :description (lambda (obj) (transcripto-menu--switch-label obj "srt")))
+
+(transient-define-infix transcripto-menu--vtt ()
+  :class 'transient-switch
+  :key "v" :argument "--vtt"
+  :format " %k %d"
+  :description (lambda (obj) (transcripto-menu--switch-label obj "vtt")))
+
+(transient-define-infix transcripto-menu--txt ()
+  :class 'transient-switch
+  :key "t" :argument "--txt"
+  :format " %k %d"
+  :description (lambda (obj) (transcripto-menu--switch-label obj "txt")))
+
+(transient-define-infix transcripto-menu--org ()
+  :class 'transient-switch
+  :key "o" :argument "--org"
+  :format " %k %d"
+  :description (lambda (obj) (transcripto-menu--switch-label obj "org")))
+
+(defun transcripto-menu--formats (args)
+  "Return the formats switched on in the menu ARGS, in the writers' order."
+  (seq-filter (lambda (format) (member (concat "--" (symbol-name format)) args))
+              transcripto-supported-formats))
 
 (defun transcripto-menu--output-default ()
   "Return where outputs go when -o is unset, for the current drafts."
@@ -273,14 +303,6 @@ A group with no children is not shown, so the queue line is a child."
                   "write to"
                   (and-let* ((value (oref obj value))) (abbreviate-file-name value))
                   (transcripto-menu--output-default))))
-
-(defun transcripto-menu--after-default ()
-  "Return the after-action used when -a is unset, for the current drafts."
-  (let ((files (transcripto-menu--has-kind-p 'file))
-        (urls (transcripto-menu--has-kind-p 'url)))
-    (cond ((and files urls) "nothing, URLs: open")
-          (urls "open")
-          (t "nothing"))))
 
 (defclass transcripto-menu-after (transient-switches) ()
   "The after-action choices, without insert when the origin buffer cannot take it.")
@@ -308,14 +330,22 @@ A group with no children is not shown, so the queue line is a child."
   :format " %k %d"
   :description (lambda (obj)
                  (transcripto-menu--label "afterwards"
-                                          (transcripto-menu--choice-value obj)
-                                          (transcripto-menu--after-default))))
+                                          (transcripto-menu--choice-value obj) "open")))
 
 (transient-define-infix transcripto-menu--overwrite ()
   :class 'transient-switch
   :key "-F" :argument "--overwrite"
   :format " %k %d"
   :description (lambda (obj) (transcripto-menu--switch-label obj "overwrite existing")))
+
+(defun transcripto-menu--captions-text (choice)
+  "Return what the site captions CHOICE does, for the label.
+Captions the site has spare the download and the recognition; the
+auto-generated ones carry no punctuation or casing."
+  (pcase choice
+    ("uploader" "the uploader's, if any")
+    ("any" "any, even auto-generated")
+    ("off" "ignored, always transcribe")))
 
 (transient-define-infix transcripto-menu--captions ()
   :class 'transient-switches
@@ -326,8 +356,11 @@ A group with no children is not shown, so the queue line is a child."
   :format " %k %d"
   :inapt-if (lambda () (not (transcripto-menu--has-kind-p 'url)))
   :description (lambda (obj)
-                 (transcripto-menu--label "existing captions"
-                                          (transcripto-menu--choice-value obj) "uploader")))
+                 (transcripto-menu--label
+                  "site captions"
+                  (and-let* ((choice (transcripto-menu--choice-value obj)))
+                    (transcripto-menu--captions-text choice))
+                  (transcripto-menu--captions-text "uploader"))))
 
 
 ;;;; From the menu to jobs
@@ -339,39 +372,40 @@ A group with no children is not shown, so the queue line is a child."
     (substring value (length argument))))
 
 (defun transcripto-menu--options (args)
-  "Return the options plist the menu ARGS stand for, without the unset ones."
+  "Return the options plist the menu ARGS stand for, without the unset ones.
+`:vad' is always there, on or off: a switch has no unset state, and the
+queue would fill in `transcripto-skip-silence' for a missing key."
   (let ((options nil))
     (pcase-dolist (`(,key . ,value)
                    (list (cons :model (transient-arg-value "--model=" args))
                          (cons :language (transient-arg-value "--language=" args))
                          (cons :translate (and (transient-arg-value "--translate" args) t))
-                         (cons :prompt (transient-arg-value "--prompt=" args))
+                         (cons :vocabulary-file (transient-arg-value "--vocabulary=" args))
                          (cons :vad (and (transient-arg-value "--vad" args) t))
-                         (cons :max-len (and-let* ((n (transient-arg-value "--cue-length=" args)))
-                                          (string-to-number n)))
+                         (cons :cues (and-let* ((unit (transcripto-menu--choice "--cues=" args)))
+                                       (intern unit)))
                          (cons :captions (pcase (transcripto-menu--choice "--captions=" args)
                                            ("off" nil)
                                            ("any" 'any)
                                            (_ 'uploader)))))
-      (when value
+      (when (or value (eq key :vad))
         (setq options (append options (list key value)))))
     options))
 
 (defun transcripto-menu-apply (job args)
   "Fill the slots of JOB from the menu ARGS and return JOB.
 The options, the destination, the after-action and the force flag come
-from ARGS; the formats only when JOB has none of its own.  A URL source
-opens its transcript when ARGS name no after-action."
+from ARGS; the formats only when JOB has none of its own.  The
+transcript opens when ARGS name no after-action."
   (let ((after (transcripto-menu--choice "--after=" args)))
     (setf (transcripto-job-options job) (transcripto-menu--options args))
     (unless (transcripto-job-formats job)
-      (setf (transcripto-job-formats job)
-            (mapcar #'intern (cdr (assoc "--formats=" args)))))
+      (setf (transcripto-job-formats job) (transcripto-menu--formats args)))
     (setf (transcripto-job-destination job) (transient-arg-value "--output=" args))
     (setf (transcripto-job-after-action job)
           (cond ((equal after "nothing") nil)
                 (after (intern after))
-                ((transcripto--url-job-p job) 'open)))
+                (t 'open)))
     (setf (transcripto-job-force job) (and (transient-arg-value "--overwrite" args) t))
     job))
 
@@ -404,8 +438,7 @@ opens its transcript when ARGS name no after-action."
 (defun transcripto-menu-edit-queue ()
   "Open the queue panel, from which submit and abort return to the suspended menu."
   (interactive)
-  ;; a multi-value option sits in the args as (ARGUMENT . VALUES)
-  (transcripto-queue (cdr (assoc "--formats=" (transient-args 'transcripto)))))
+  (transcripto-queue (mapcar #'symbol-name (transcripto-menu--formats (transient-args 'transcripto)))))
 
 (defun transcripto-menu--transcribe-inapt-p ()
   "Return non-nil when RET has nothing to commit or a program is missing.
@@ -523,14 +556,15 @@ while no active map binds <return> itself; evil's Dired map does."
 
 (defun transcripto-menu--default-value ()
   "Return the menu's starting arguments from the transcripto settings.
-Model, language and cue length start unset: their labels show the
-setting they fall back to, and transient unsets a valued option on the
-first press instead of prompting, so pre-filling them would make `-m',
-`-l' and `-c' need two presses."
-  (list
-   ;; a multi-value option reads its default as (ARGUMENT . VALUES)
-   (cons "--formats=" (mapcar #'symbol-name transcripto-formats))
-   "--captions=uploader"))
+Model, language and cues start unset: their labels show the setting
+they fall back to, and transient unsets a valued option on the first
+press instead of prompting, so pre-filling `-m' and `-l' would make
+them need two presses."
+  (delq nil
+        (append
+         (mapcar (lambda (format) (concat "--" (symbol-name format))) transcripto-formats)
+         (list (and transcripto-skip-silence "--vad")
+               "--captions=uploader"))))
 
 (defclass transcripto-menu-prefix (transient-prefix) ()
   "The menu's prefix, which a resume brings back with its values.")
@@ -594,15 +628,20 @@ one on the kill ring.  RET commits the drafts and starts the worker."
     (transcripto-menu--model-infix)
     (transcripto-menu--language)
     (transcripto-menu--translate)
-    (transcripto-menu--prompt)
+    (transcripto-menu--vocabulary)
     (transcripto-menu--skip-silence)
-    (transcripto-menu--cue-length)]
+    (transcripto-menu--cues)]
    ["Output"
-    (transcripto-menu--formats)
     (transcripto-menu--output)
     (transcripto-menu--after)
     (transcripto-menu--overwrite)
     (transcripto-menu--captions)]]
+  [:class transient-row
+   (:info (lambda () (propertize "Formats" 'face 'transient-heading)) :format "%d")
+   (transcripto-menu--srt)
+   (transcripto-menu--vtt)
+   (transcripto-menu--txt)
+   (transcripto-menu--org)]
   [:class transient-row
    :setup-children transcripto-menu--actions]
   [:class transient-column :hide always
@@ -923,8 +962,8 @@ returns to the menu, \\[transcripto-queue-abort] drops the edits."
 (defun transcripto-queue (&optional default-formats)
   "Open the queue panel, one editable line per job.
 DEFAULT-FORMATS, format names, are shown on jobs without formats of
-their own; the menu passes its -f, otherwise `transcripto-formats' stand
-in."
+their own; the menu passes its formats row, otherwise
+`transcripto-formats' stand in."
   (interactive)
   (let ((buffer (get-buffer-create transcripto-queue-buffer-name)))
     (with-current-buffer buffer
