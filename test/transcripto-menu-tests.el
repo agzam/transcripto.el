@@ -94,6 +94,22 @@
         (expect (transcripto-menu-test--inapt-p 'transcripto-menu-dry-run) :to-be t)
         (expect (transcripto-menu-test--inapt-p 'transcripto-cancel) :to-be t))))
 
+  (it "binds the <return> event next to RET, hidden and under the same gate"
+    (transcripto-menu-test-with-setup dir
+      (let ((text (transcripto-menu-test--render))
+            (map (transient--make-transient-map))
+            (gates (lambda ()
+                     (mapcar (lambda (obj) (oref obj inapt))
+                             (seq-filter (lambda (obj) (eq (oref obj command) 'transcripto-menu-transcribe))
+                                         transient--suffixes)))))
+        (expect (lookup-key map (kbd "RET")) :to-be 'transcripto-menu-transcribe)
+        (expect (lookup-key map [return]) :to-be 'transcripto-menu-transcribe)
+        (expect text :not :to-match "<return>")
+        (expect (funcall gates) :to-equal '(t t))
+        (transcripto-menu-test--draft "/media/a.mp4")
+        (transcripto-menu-test--render)
+        (expect (funcall gates) :to-equal '(nil nil)))))
+
   (it "quotes up to three unfinished items and counts more"
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test--draft "/media/a.mp4")
@@ -187,17 +203,34 @@
         (expect text :to-match " RET transcribe 1 file ")
         (expect (transcripto-menu-test--inapt-p 'transcripto-cancel) :to-be nil))))
 
-  (it "lists what is missing and greys RET until it is there"
+  (it "lists a missing program and greys RET until it is there"
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test--draft "https://x.com/v")
-      (let ((transcripto-whisper-cpp-default-model "tiny")
-            (transcripto-ytdlp-program "transcripto-no-such-program"))
+      (let ((transcripto-ytdlp-program "transcripto-no-such-program"))
         (let ((text (transcripto-menu-test--render)))
           (expect text :to-match "\n ! transcripto-no-such-program is not on PATH, URL sources need it\n")
-          (expect text :to-match "\n ! model tiny is not downloaded: press M\n")
+          (expect text :to-match " RET transcribe 1 URL ")
           (expect (transcripto-menu-test--inapt-p 'transcripto-menu-transcribe) :to-be t)))
       (expect (transcripto-menu-test--render) :not :to-match "\n !")
       (expect (transcripto-menu-test--inapt-p 'transcripto-menu-transcribe) :to-be nil)))
+
+  (it "turns RET into the models menu while a model is missing"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (let ((transcripto-whisper-cpp-default-model "tiny"))
+        (let ((text (transcripto-menu-test--render))
+              (map (transient--make-transient-map)))
+          (expect text :to-match "\n ! model tiny is not downloaded: press RET or M\n")
+          (expect text :to-match "\n RET models    e queue ")
+          (expect text :not :to-match "transcribe")
+          (expect (lookup-key map (kbd "RET")) :to-be 'transcripto-models)
+          (expect (lookup-key map [return]) :to-be 'transcripto-models)
+          (expect (seq-some (lambda (obj) (eq (oref obj command) 'transcripto-menu-transcribe))
+                            transient--suffixes)
+                  :to-be nil)))
+      (let ((map (progn (transcripto-menu-test--render) (transient--make-transient-map))))
+        (expect (lookup-key map (kbd "RET")) :to-be 'transcripto-menu-transcribe)
+        (expect (lookup-key map [return]) :to-be 'transcripto-menu-transcribe))))
 
   (it "lists the models with their state in the models menu"
     (transcripto-menu-test-with-setup dir
@@ -207,7 +240,27 @@
         (expect text :to-match "\n base +142 MB  on disk\n")
         (expect text :to-match "\n large-v3-turbo +1.5 GB  on disk  (default)\n")
         (expect text :to-match "\n VAD (silero) +885 KB  not downloaded\n")
-        (expect text :to-match "\n d download model…    v download VAD model    s set default model…")))))
+        (expect text :to-match "\n d download model…    v download VAD model    s set default model…    c set model directory…    o open in Dired"))))
+
+  (it "changes the model directory for the session and opens it in Dired"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test-with-temp-dir other
+        (transcripto-menu-test--touch other "ggml-tiny.bin")
+        (spy-on 'read-directory-name :and-return-value other)
+        (call-interactively #'transcripto-menu-set-model-directory)
+        (expect transcripto-whisper-cpp-model-directory :to-equal (expand-file-name other))
+        (expect (transcripto-menu-test--render 'transcripto-models)
+                :to-match (concat "\\`Models in " (regexp-quote (abbreviate-file-name other)) "\n tiny +75 MB  on disk\n"))
+        (let ((fresh (expand-file-name "fresh/" other)))
+          (setq transcripto-whisper-cpp-model-directory fresh)
+          (spy-on 'dired)
+          (transcripto-menu-open-model-directory)
+          (expect (file-directory-p fresh) :to-be t)
+          (expect 'dired :to-have-been-called-with fresh))
+        (expect (oref (seq-find (lambda (obj) (eq (oref obj command) 'transcripto-menu-open-model-directory))
+                                transient--suffixes)
+                      transient)
+                :to-be 'transient--do-quit-all)))))
 
 (describe "transcripto-menu-problems"
   (it "checks the programs, the model file and the VAD file"
@@ -220,7 +273,7 @@
                             "transcripto-no-such-ffmpeg is not on PATH")))
       (spy-on 'transcripto-menu--args :and-return-value '("--vad" "--model=base"))
       (expect (transcripto-menu-problems)
-              :to-equal '("the VAD model for skip silence is not downloaded: press M")))))
+              :to-equal '("the VAD model for skip silence is not downloaded: press RET or M")))))
 
 ;;; From the menu to jobs
 

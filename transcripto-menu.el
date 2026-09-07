@@ -62,26 +62,39 @@ tuned without translation data."
                          (current-buffer))
     (or buffer-read-only (derived-mode-p 'dired-mode 'special-mode))))
 
+(defun transcripto-menu--missing-models ()
+  "Return the model files the run needs and the disk lacks, one string each.
+The current model's file and, with skip silence on, the VAD model."
+  (let ((model (transcripto-menu--model)))
+    (delq nil
+          (list
+           (unless (file-exists-p (transcripto-whisper-cpp-model-file model))
+             (format "model %s is not downloaded" model))
+           (when (and (member "--vad" (transcripto-menu--args))
+                      (not (file-exists-p (transcripto-whisper-cpp-vad-model-file))))
+             "the VAD model for skip silence is not downloaded")))))
+
+(defun transcripto-menu--model-missing-p ()
+  "Return non-nil when a model file is missing; RET opens the models menu then."
+  (and (transcripto-menu--missing-models) t))
+
 (defun transcripto-menu-problems ()
   "Return the obstacles to transcribing, one string each, or nil.
 Checked: whisper-cli and ffmpeg on PATH, yt-dlp when a URL is drafted,
 the model file of the current model, the VAD model when skip silence is
 on."
-  (let ((model (transcripto-menu--model)))
-    (delq nil
-          (list
-           (unless (executable-find transcripto-whisper-cpp-program)
-             (format "%s is not on PATH" transcripto-whisper-cpp-program))
-           (unless (executable-find transcripto-ffmpeg-program)
-             (format "%s is not on PATH" transcripto-ffmpeg-program))
-           (when (and (transcripto-menu--has-kind-p 'url)
-                      (not (executable-find transcripto-ytdlp-program)))
-             (format "%s is not on PATH, URL sources need it" transcripto-ytdlp-program))
-           (unless (file-exists-p (transcripto-whisper-cpp-model-file model))
-             (format "model %s is not downloaded: press M" model))
-           (when (and (member "--vad" (transcripto-menu--args))
-                      (not (file-exists-p (transcripto-whisper-cpp-vad-model-file))))
-             "the VAD model for skip silence is not downloaded: press M")))))
+  (delq nil
+        (append
+         (list
+          (unless (executable-find transcripto-whisper-cpp-program)
+            (format "%s is not on PATH" transcripto-whisper-cpp-program))
+          (unless (executable-find transcripto-ffmpeg-program)
+            (format "%s is not on PATH" transcripto-ffmpeg-program))
+          (when (and (transcripto-menu--has-kind-p 'url)
+                     (not (executable-find transcripto-ytdlp-program)))
+            (format "%s is not on PATH, URL sources need it" transcripto-ytdlp-program)))
+         (mapcar (lambda (missing) (concat missing ": press RET or M"))
+                 (transcripto-menu--missing-models)))))
 
 (defun transcripto-menu--plural (count singular)
   "Return COUNT with SINGULAR, pluralized by an s."
@@ -394,11 +407,47 @@ opens its transcript when ARGS name no after-action."
   ;; a multi-value option sits in the args as (ARGUMENT . VALUES)
   (transcripto-queue (cdr (assoc "--formats=" (transient-args 'transcripto)))))
 
+(defun transcripto-menu--transcribe-inapt-p ()
+  "Return non-nil when RET has nothing to commit or a program is missing.
+A missing model is not checked here: RET opens the models menu then."
+  (or (null (transcripto-drafts)) (transcripto-menu-problems)))
+
 (defun transcripto-menu--transcribe-label ()
   "Return the RET label, naming what it would commit."
   (if-let* ((label (transcripto-menu--draft-count-label)))
       (concat "transcribe " label)
     "transcribe"))
+
+;; The suffixes on RET and on the <return> event are chosen when the menu
+;; is set up or refreshed: a suffix excluded through :if stays in the
+;; keymap as an inactive binding, so the choice is made before parsing.
+(defun transcripto-menu--return-spec (key)
+  "Return the suffix spec on KEY: commit the drafts, or the models menu.
+While a model file is missing the models menu is the only useful step."
+  (if (transcripto-menu--model-missing-p)
+      (list key "models" 'transcripto-models)
+    (list key 'transcripto-menu-transcribe
+          :description 'transcripto-menu--transcribe-label
+          :inapt-if 'transcripto-menu--transcribe-inapt-p)))
+
+(defun transcripto-menu--actions (_children)
+  "Return the action row, RET first."
+  (transient-parse-suffixes
+   'transcripto
+   (cons (transcripto-menu--return-spec "RET")
+         '(("e" "queue" transcripto-menu-edit-queue :transient transient--do-suspend)
+           ("n" "dry run" transcripto-menu-dry-run
+            :inapt-if (lambda () (null (transcripto-drafts))))
+           ("l" "log" transcripto-log :transient t)
+           ("K" "cancel queue" transcripto-cancel :transient t
+            :inapt-if (lambda () (not (transcripto-busy-p))))
+           ("M" "models" transcripto-models)))))
+
+(defun transcripto-menu--return-event (_children)
+  "Return the hidden suffix on the <return> event, the same as RET.
+The Return key arrives as that event, which Emacs turns into RET only
+while no active map binds <return> itself; evil's Dired map does."
+  (transient-parse-suffixes 'transcripto (list (transcripto-menu--return-spec "<return>"))))
 
 
 ;;;; Models menu
@@ -439,8 +488,22 @@ opens its transcript when ARGS name no after-action."
   (message "transcripto: default model is %s for this session; customize %s to keep it"
            name 'transcripto-whisper-cpp-default-model))
 
+(defun transcripto-menu-set-model-directory (directory)
+  "Read the models from DIRECTORY for this session."
+  (interactive
+   (list (read-directory-name "Model directory: " transcripto-whisper-cpp-model-directory)))
+  (setq transcripto-whisper-cpp-model-directory (expand-file-name directory))
+  (message "transcripto: models are read from %s for this session; customize %s to keep it"
+           (abbreviate-file-name directory) 'transcripto-whisper-cpp-model-directory))
+
+(defun transcripto-menu-open-model-directory ()
+  "Open the model directory in Dired, creating it first when it is missing."
+  (interactive)
+  (make-directory transcripto-whisper-cpp-model-directory t)
+  (dired transcripto-whisper-cpp-model-directory))
+
 (transient-define-prefix transcripto-models ()
-  "Show the whisper.cpp models on disk and download more."
+  "Show the whisper.cpp models on disk, download more, choose where they sit."
   [:class transient-column
    :description (lambda ()
                   (format "Models in %s"
@@ -449,7 +512,11 @@ opens its transcript when ARGS name no after-action."
   [:class transient-row
    ("d" "download model…" transcripto-whisper-cpp-download-model)
    ("v" "download VAD model" transcripto-whisper-cpp-download-vad-model)
-   ("s" "set default model…" transcripto-menu-set-default-model)])
+   ("s" "set default model…" transcripto-menu-set-default-model)
+   ("c" "set model directory…" transcripto-menu-set-model-directory)
+   ;; Dired is the destination, so every menu closes instead of resuming.
+   ("o" "open in Dired" transcripto-menu-open-model-directory
+    :transient transient--do-quit-all)])
 
 
 ;;;; The menu
@@ -537,16 +604,9 @@ one on the kill ring.  RET commits the drafts and starts the worker."
     (transcripto-menu--overwrite)
     (transcripto-menu--captions)]]
   [:class transient-row
-   ("RET" transcripto-menu-transcribe
-    :description transcripto-menu--transcribe-label
-    :inapt-if (lambda () (or (null (transcripto-drafts)) (transcripto-menu-problems))))
-   ("e" "queue" transcripto-menu-edit-queue :transient transient--do-suspend)
-   ("n" "dry run" transcripto-menu-dry-run
-    :inapt-if (lambda () (null (transcripto-drafts))))
-   ("l" "log" transcripto-log :transient t)
-   ("K" "cancel queue" transcripto-cancel :transient t
-    :inapt-if (lambda () (not (transcripto-busy-p))))
-   ("M" "models" transcripto-models)]
+   :setup-children transcripto-menu--actions]
+  [:class transient-column :hide always
+   :setup-children transcripto-menu--return-event]
   (interactive)
   (when-let* ((sources (transcripto-context-sources)))
     (pcase-let ((`(,origin . ,dropped) (transcripto-menu--context-origin sources)))
