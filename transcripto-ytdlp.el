@@ -94,12 +94,26 @@ the media for the queue.  `transcripto-ytdlp-extra-arguments' come last."
        (* 1000 (string-to-number (match-string 3 string)))
        (string-to-number (match-string 4 string)))))
 
+(defconst transcripto-ytdlp--entities
+  '(("amp" . "&") ("lt" . "<") ("gt" . ">") ("quot" . "\"") ("apos" . "'") ("nbsp" . " ")
+    ("lrm" . "\u200e") ("rlm" . "\u200f"))
+  "Alist mapping the named HTML entities found in captions to their text.")
+
 (defun transcripto-ytdlp--decode-entities (text)
-  "Return TEXT with its HTML entities replaced by the characters they stand for."
+  "Return TEXT with its HTML entities replaced by the characters they stand for.
+An entity that is neither a number nor in `transcripto-ytdlp--entities'
+stays as it is."
   (replace-regexp-in-string
-   "&\\(?:nbsp\\|amp\\|lt\\|gt\\);"
+   "&\\(?:\\([a-z]+\\)\\|#\\([0-9]+\\)\\|#x\\([0-9a-f]+\\)\\);"
    (lambda (entity)
-     (cdr (assoc entity '(("&nbsp;" . " ") ("&amp;" . "&") ("&lt;" . "<") ("&gt;" . ">")))))
+     (let ((name (match-string 1 entity))
+           (decimal (match-string 2 entity))
+           (hex (match-string 3 entity)))
+       (or (if name
+               (cdr (assoc name transcripto-ytdlp--entities))
+             (let ((code (if hex (string-to-number hex 16) (string-to-number decimal))))
+               (and (characterp code) (string code))))
+           entity)))
    text t t))
 
 (defun transcripto-ytdlp--clean-line (line)
@@ -115,21 +129,22 @@ Tags go first, entities after, so an escaped angle bracket survives."
 (defun transcripto-ytdlp--vtt-cues (text)
   "Return the cues of the WebVTT document TEXT as lists (START-MS END-MS LINE...).
 Anything outside a cue, such as the header, cue identifiers and NOTE
-blocks, is ignored.  A blank line ends a cue only once the cue holds
-text, because generated YouTube captions open their first cue with one."
+blocks, is ignored, and so is a cue whose times cannot be read.  An
+empty line ends a cue; a line of spaces does not, because generated
+YouTube captions pad their cues with such lines."
   (let ((cues nil)
         (cue nil))
-    (dolist (line (split-string text "\n"))
-      (setq line (string-trim line))
+    (dolist (line (split-string text "\r?\n"))
       (cond
-       ((string-match "\\`\\([0-9:.]+\\) +--> +\\([0-9:.]+\\)" line)
+       ((string-match "\\`[ \t]*\\([0-9:.]+\\)[ \t]+-->[ \t]+\\([0-9:.]+\\)" line)
         (when cue (push (nreverse cue) cues))
         (let ((start (match-string 1 line))
               (end (match-string 2 line)))
-          (setq cue (list (transcripto-ytdlp--timestamp-ms end)
-                          (transcripto-ytdlp--timestamp-ms start)))))
+          (setq cue (when-let* ((start-ms (transcripto-ytdlp--timestamp-ms start))
+                                (end-ms (transcripto-ytdlp--timestamp-ms end)))
+                      (list end-ms start-ms)))))
        ((string-empty-p line)
-        (when (cddr cue)
+        (when cue
           (push (nreverse cue) cues)
           (setq cue nil)))
        (cue
@@ -146,7 +161,8 @@ the one before, and a 10 ms holding cue repeats the whole text.  When
 the file carries word timestamps, the mark of such captions, every line
 the previous cue already showed is dropped, along with cues left empty."
   (let* ((text (with-temp-buffer
-                 (insert-file-contents file)
+                 (let ((coding-system-for-read 'utf-8))
+                   (insert-file-contents file))
                  (buffer-string)))
          (rolling (string-match-p transcripto-ytdlp--karaoke-regexp text))
          (previous nil)

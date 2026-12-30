@@ -3,89 +3,102 @@
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 ;;
 ;;; Commentary:
-;;  Runs the installed whisper-cli on the jfk.wav sample that Homebrew
-;;  installs next to it.  The for-tests-ggml-tiny.bin shipped alongside
-;;  carries no weights, so the specs use the real tiny.en model, fetched
-;;  once into .models/ through the package's own download command.  Every
-;;  spec is skipped when whisper-cli or the sample is absent.
+;;  Runs the installed whisper-cli on whisper.cpp's jfk.wav sample with the
+;;  real tiny.en model, since the one Homebrew ships carries no weights.  The
+;;  package's own download code fetches what is missing once into .models/.
+;;  Without whisper-cli every spec is skipped.
 ;;
 ;;; Code:
 
 (require 'buttercup)
+(require 'spec-test)
+(require 'transcripto-specs)
 (require 'transcripto-whisper-cpp)
 
 (defconst transcripto-whisper-cpp-itest--model-directory
   (expand-file-name "../.models" (file-name-directory (or load-file-name buffer-file-name)))
-  "Repo-local cache for the model the specs run; not a build artifact.")
+  "Repo-local cache for the model and the sample; not a build artifact.")
 
 (defconst transcripto-whisper-cpp-itest--model "tiny.en"
   "Smallest whisper.cpp model with real weights, 75 MB.")
 
-(defun transcripto-whisper-cpp-itest--sample ()
-  "Return the jfk.wav sample installed next to whisper-cli, or nil."
-  (when-let* ((program (executable-find transcripto-whisper-cpp-program))
-              (bin (file-name-directory (file-truename program)))
-              (prefix (file-name-directory (directory-file-name bin)))
-              (wav (expand-file-name "share/whisper-cpp/jfk.wav" prefix)))
-    (and (file-exists-p wav) wav)))
+(defconst transcripto-whisper-cpp-itest--sample-url
+  "https://raw.githubusercontent.com/ggml-org/whisper.cpp/v1.8.2/samples/jfk.wav"
+  "Eleven seconds of speech, for a whisper-cli installed without its sample.")
 
-(defun transcripto-whisper-cpp-itest--download-live-p ()
-  "Return non-nil while a download process of the package is alive.
-The package starts a second curl when the first one is killed, so the
-returned process alone does not tell when the fetch is over."
-  (seq-some (lambda (process)
-              (and (process-live-p process)
-                   (string-prefix-p "transcripto-download" (process-name process))))
+(defun transcripto-whisper-cpp-itest--downloading-p ()
+  "Return non-nil until the sentinel of the package's last download has run.
+Emacs takes a process off its list right before the sentinel, which
+starts a second curl when the first one was killed."
+  (seq-some (lambda (process) (string-prefix-p "transcripto-download" (process-name process)))
             (process-list)))
 
-(defun transcripto-whisper-cpp-itest--download-model ()
-  "Fetch the test model through the package command and wait for it.
-Return non-nil when the model file is in place afterwards."
-  (let ((file (transcripto-whisper-cpp-model-file transcripto-whisper-cpp-itest--model))
-        (deadline (+ (float-time) 300))
-        (tries 100))
-    (when (transcripto-whisper-cpp-download-model transcripto-whisper-cpp-itest--model)
-      (while (and (transcripto-whisper-cpp-itest--download-live-p)
-                  (< (float-time) deadline))
-        (accept-process-output nil 0.2))
-      ;; The sentinel that renames the file may run one wait later.
-      (while (and (not (file-exists-p file)) (< 0 tries))
-        (setq tries (1- tries))
-        (accept-process-output nil 0.1)))
-    (file-exists-p file)))
+(defun transcripto-whisper-cpp-itest--ensure (file download)
+  "Return FILE, fetched by the function DOWNLOAD unless it is there already."
+  (unless (file-exists-p file)
+    (funcall download)
+    (let ((deadline (+ (float-time) 300)))
+      ;; waiting for a process: there is no sequence to map over
+      (while (and (transcripto-whisper-cpp-itest--downloading-p) (< (float-time) deadline))
+        (accept-process-output nil 0.2)))
+    (unless (file-exists-p file)
+      (buttercup-fail "Could not download %s" file)))
+  file)
 
 (defun transcripto-whisper-cpp-itest--ensure-model ()
   "Download the test model into the cache unless it is there already."
-  (let ((file (transcripto-whisper-cpp-model-file transcripto-whisper-cpp-itest--model)))
-    (unless (or (file-exists-p file)
-                (transcripto-whisper-cpp-itest--download-model))
-      (buttercup-fail "Could not download %s" file))))
+  (transcripto-whisper-cpp-itest--ensure
+   (transcripto-whisper-cpp-model-file transcripto-whisper-cpp-itest--model)
+   (lambda () (transcripto-whisper-cpp-download-model transcripto-whisper-cpp-itest--model))))
+
+(defun transcripto-whisper-cpp-itest--sample ()
+  "Return the jfk.wav installed next to whisper-cli, or else a downloaded one."
+  (let* ((bin (file-name-directory (file-truename (executable-find transcripto-whisper-cpp-program))))
+         (prefix (file-name-directory (directory-file-name bin)))
+         (installed (expand-file-name "share/whisper-cpp/jfk.wav" prefix))
+         (cached (expand-file-name "jfk.wav" transcripto-whisper-cpp-itest--model-directory)))
+    (if (file-exists-p installed)
+        installed
+      (transcripto-whisper-cpp-itest--ensure
+       cached (lambda () (transcripto-whisper-cpp--download transcripto-whisper-cpp-itest--sample-url cached))))))
 
 (defun transcripto-whisper-cpp-itest--transcribe (options)
   "Run whisper-cli on the sample for a job with OPTIONS.
 Return the job with its segments parsed."
   (unless (transcripto-whisper-cpp-available-p)
     (buttercup-skip "%s is not on PATH" transcripto-whisper-cpp-program))
-  (let ((sample (transcripto-whisper-cpp-itest--sample)))
-    (unless sample
-      (buttercup-skip "jfk.wav is not installed next to %s" transcripto-whisper-cpp-program))
-    (let ((dir (file-name-as-directory (make-temp-file "transcripto-itest" t)))
-          (transcripto-whisper-cpp-model-directory transcripto-whisper-cpp-itest--model-directory))
-      (unwind-protect
-          (let* ((wav (expand-file-name "jfk.wav" dir))
-                 (job (transcripto-job-create :source `(:type file :path ,wav)
-                                              :backend 'whisper-cpp
-                                              :options options
-                                              :wav wav)))
-            (transcripto-whisper-cpp-itest--ensure-model)
-            (copy-file sample wav)
-            (let* ((argv (transcripto-whisper-cpp-command job wav))
-                   (status (with-temp-buffer
-                             (apply #'call-process (car argv) nil (current-buffer) nil (cdr argv)))))
-              (expect status :to-equal 0))
-            (setf (transcripto-job-segments job) (transcripto-whisper-cpp-parse job))
-            job)
-        (delete-directory dir t)))))
+  (let ((dir (file-name-as-directory (make-temp-file "transcripto-itest" t)))
+        (transcripto-whisper-cpp-model-directory transcripto-whisper-cpp-itest--model-directory))
+    (unwind-protect
+        (let* ((wav (expand-file-name "jfk.wav" dir))
+               (job (transcripto-job-create :source `(:type file :path ,wav)
+                                            :backend 'whisper-cpp
+                                            :options options
+                                            :wav wav)))
+          (transcripto-whisper-cpp-itest--ensure-model)
+          (copy-file (transcripto-whisper-cpp-itest--sample) wav)
+          (let* ((argv (transcripto-whisper-cpp-command job wav))
+                 (status (with-temp-buffer
+                           (apply #'call-process (car argv) nil (current-buffer) nil (cdr argv)))))
+            (expect status :to-equal 0))
+          (expect (transcripto-whisper-cpp--read-json (expand-file-name "jfk.json" dir))
+                  :to-conform-to :whisper/document)
+          (setf (transcripto-job-segments job) (transcripto-whisper-cpp-parse job))
+          job)
+      (delete-directory dir t))))
+
+(describe "whisper-cli"
+  (it "knows every flag the backend passes"
+    (unless (transcripto-whisper-cpp-available-p)
+      (buttercup-skip "%s is not on PATH" transcripto-whisper-cpp-program))
+    (let ((help (with-temp-buffer
+                  (call-process transcripto-whisper-cpp-program nil t nil "--help")
+                  (buffer-string)))
+          (argv (transcripto-whisper-cpp-command
+                 (transcripto-job-create :options '(:translate t :vad t :offset 1 :duration 1 :max-len 1))
+                 "talk.wav")))
+      (dolist (flag (seq-filter (lambda (argument) (string-prefix-p "-" argument)) argv))
+        (expect help :to-match (concat "^ *\\(?:-[a-z]+[ ,].*\\)?" (regexp-quote flag) "[ ,]"))))))
 
 (describe "whisper-cpp on jfk.wav"
   (it "renders an srt with the JFK line and reports the language"

@@ -11,6 +11,7 @@
 
 (require 'buttercup)
 (require 'dired)
+(require 'test-check)
 (require 'transcripto)
 
 ;;; Helpers
@@ -102,7 +103,7 @@ A name with a directory part gets that directory created."
     (transcripto-sources-test-with-temp-dir dir
       (pcase-let ((`(,a) (transcripto-sources-test--touch dir "a.mp4")))
         (with-temp-buffer
-          (insert "https://a.com/1\n  a note \n" a "\n" dir "\n/nowhere/x.mp4\n")
+          (insert "  https://a.com/1\t\n  a note \n" a "\n" dir "\n/nowhere/x.mp4\n")
           (let ((transient-mark-mode t))
             (push-mark (point-min) t t)
             (goto-char (point-max))
@@ -149,9 +150,42 @@ A name with a directory part gets that directory created."
     (transcripto-sources-test-with-temp-dir dir
       (pcase-let ((`(,b ,a ,_notes ,c)
                    (transcripto-sources-test--touch dir "b.mp4" "A.MP3" "notes.txt" "sub/c.wav")))
-        (expect (transcripto-directory-media dir t) :to-equal (list a b c))))))
+        (expect (transcripto-directory-media dir t) :to-equal (list a b c)))))
+
+  (it "takes no directory for a media file, whatever its name"
+    (transcripto-sources-test-with-temp-dir dir
+      (let ((files (transcripto-sources-test--touch dir "clips.mp4/a.mp4")))
+        (expect (transcripto-directory-media dir t) :to-equal files)
+        (expect (transcripto-directory-media dir) :to-be nil))))
+
+  (it "goes on past a subdirectory it may not read"
+    (transcripto-sources-test-with-temp-dir dir
+      (pcase-let* ((`(,a ,hidden) (transcripto-sources-test--touch dir "a.mp4" "locked/b.mp4"))
+                   (locked (file-name-directory hidden)))
+        (unwind-protect
+            (progn
+              (set-file-modes locked 0)
+              (assume (not (file-readable-p locked)) "root reads every directory")
+              (expect (transcripto-directory-media dir t) :to-equal (list a)))
+          (set-file-modes locked #o700))))))
 
 (describe "transcripto-expand-sources"
+  (it "returns each file and URL once, and the same list when it expands that again"
+    (transcripto-sources-test-with-temp-dir dir
+      (transcripto-sources-test--touch dir "a.mp4" "b.txt" "sub/c.wav" "sub/deep/d.MKV" "empty/notes.org")
+      (tc/checking "expand" 50
+          [sources (gen/list (gen/elements '("a.mp4" "b.txt" "sub/" "sub" "sub/c.wav" "./sub/../a.mp4" "gone.mp4" "empty/"
+                                             "https://x.com/v" "https://x.com/v?t=1")))]
+        (let* ((default-directory dir)
+               (inhibit-message t)
+               (expanded (transcripto-expand-sources sources)))
+          (expect (delete-dups (copy-sequence expanded)) :to-equal expanded)
+          (expect (transcripto-expand-sources expanded) :to-equal expanded)
+          (dolist (source sources)
+            (cond ((string-prefix-p "https" source) (expect expanded :to-contain source))
+                  ((string-suffix-p "a.mp4" source) (expect expanded :to-contain (expand-file-name "a.mp4" dir)))
+                  ((string-prefix-p "sub" source) (expect expanded :to-contain (expand-file-name "sub/c.wav" dir)))))))))
+
   (it "keeps URLs, expands files and scans directories recursively, once each"
     (transcripto-sources-test-with-temp-dir dir
       (pcase-let ((`(,b ,a ,_notes ,c)
@@ -192,7 +226,8 @@ A name with a directory part gets that directory created."
     (let ((answers '("https://a.com/1" "  https://b.com/2 " "")))
       (spy-on 'read-string :and-call-fake (lambda (&rest _) (pop answers)))
       (with-temp-buffer
-        (expect (transcripto-read-urls) :to-equal '("https://a.com/1" "https://b.com/2")))))
+        (expect (transcripto-read-urls) :to-equal '("https://a.com/1" "https://b.com/2")))
+      (expect 'read-string :to-have-been-called-with "URL (empty to finish): ")))
 
   (it "refuses an answer that is not a URL"
     (spy-on 'read-string :and-return-value "nope")
@@ -240,7 +275,28 @@ A name with a directory part gets that directory created."
           (expect (mapcar #'transcripto-job-name jobs) :to-equal '("n" "n" "n"))
           ;; a script opens nothing unless it asks, unlike the menu
           (expect (mapcar #'transcripto-job-after-action jobs) :to-equal '(nil nil nil))
-          (expect (featurep 'transcripto-whisper-cpp) :to-be t))))))
+          (expect (featurep 'transcripto-whisper-cpp) :to-be t)))))
+
+  (it "finds the backend and the yt-dlp commands from a script that loads transcripto.el alone"
+    (transcripto-sources-test-with-temp-dir dir
+      (let ((script '(progn
+                       (setq transcripto-ffmpeg-program "true"
+                             transcripto-ytdlp-program "true"
+                             transcripto-whisper-cpp-program "true")
+                       (transcripto-transcribe '("https://x.com/v"))
+                       (while (transcripto-busy-p) (accept-process-output nil 0.01))
+                       (princ (with-current-buffer transcripto-log-buffer-name (buffer-string))))))
+        (expect (with-temp-buffer
+                  (call-process (expand-file-name invocation-name invocation-directory) nil '(t nil) nil
+                                "-Q" "--batch" "--init-directory" dir
+                                "-L" (file-name-directory (locate-library "transcripto"))
+                                "-l" "transcripto" "--eval" (prin1-to-string script))
+                  (buffer-string))
+                :to-match "\\$ true -f bestaudio/best .* https://x\\.com/v\n.* failed: No file named by yt-dlp\n")))))
 
 (provide 'transcripto-sources-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("tc/" . "test-check-"))
+;; End:
 ;;; transcripto-sources-tests.el ends here

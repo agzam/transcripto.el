@@ -3,6 +3,10 @@ ELPA_DIR = $(CURDIR)/.elpa
 SANDBOX_DIR = $(CURDIR)/.sandbox
 AUTOLOADS = $(CURDIR)/transcripto-autoloads.el
 PACKAGE_FILES = transcripto.el transcripto-whisper-cpp.el transcripto-ytdlp.el transcripto-menu.el transcripto-embark.el
+UNIT_TESTS = test/transcripto-tests.el test/transcripto-whisper-cpp-tests.el test/transcripto-ytdlp-tests.el \
+	test/transcripto-queue-tests.el test/transcripto-sources-tests.el test/transcripto-menu-tests.el
+EMBARK_TESTS = test/transcripto-embark-tests.el
+JOBS ?= 4
 
 # Every Emacs invocation runs against a repo-local user-emacs-directory, so
 # nothing touches the developer's real ~/.emacs.d (eln cache, auto-save list,
@@ -18,59 +22,91 @@ EMACS_SANDBOX = $(EMACS) -Q --init-directory "$(SANDBOX_DIR)" \
 	--eval "(require 'package)" \
 	--eval "(package-initialize)"
 
-.PHONY: help deps test test-integration check-compile check-autoloads lint sandbox clean
+# Runs the command after it with a HOME and a TMPDIR of its own, outside the
+# repo and deleted at the end: a mutated path or deletion guard would reach
+# the developer's files otherwise.
+ISOLATED = sh -c 'dir=$$(mktemp -d) && mkdir "$$dir/home" "$$dir/tmp" && \
+	HOME="$$dir/home" TMPDIR="$$dir/tmp" XDG_DATA_HOME= "$$@"; \
+	status=$$?; rm -rf "$$dir"; exit $$status' isolated
+
+.PHONY: help deps test embark test-embark test-integration test-keys mutate check-compile check-autoloads lint sandbox clean
 
 help:
 	@echo "Available commands:"
 	@echo "  make deps             Install dependencies into .elpa"
 	@echo "  make test             Run unit tests"
+	@echo "  make test-embark      Run the Embark tests against a real Embark"
 	@echo "  make test-integration Run whisper-cli on the jfk.wav sample (skipped without whisper-cli)"
+	@echo "  make test-keys        Type into emacs -nw, plain and evil, with the real programs"
+	@echo "  make mutate           Grade the tests with mutante (FILE, DEFUNS)"
 	@echo "  make check-compile    Byte-compile with warnings as errors"
 	@echo "  make check-autoloads  Generate and load autoloads"
 	@echo "  make lint             Run package-lint and checkdoc"
 	@echo "  make sandbox          Launch emacs -Q with transcripto loaded"
 	@echo "  make clean            Remove build artifacts"
 
+$(SANDBOX_DIR):
+	@mkdir -p "$(SANDBOX_DIR)"
+
 # transient is built into Emacs 29+, and package-install on the bare symbol
 # keeps the built-in; the archive descriptor installs the MELPA version.
-$(ELPA_DIR):
+# test-check, spec and mutante are not on MELPA; package-vc-install records
+# each clone in the sandbox and fails when that directory is missing.
+$(ELPA_DIR): | $(SANDBOX_DIR)
 	@echo "Installing dependencies..."
 	$(EMACS_BATCH) \
 	--eval "(package-refresh-contents)" \
 	--eval "(package-install (cadr (assq 'transient package-archive-contents)))" \
 	--eval "(package-install 'buttercup)" \
-	--eval "(package-install 'package-lint)"
+	--eval "(package-install 'package-lint)" \
+	--eval "(package-vc-install \"https://github.com/agzam/test-check.el\")" \
+	--eval "(package-vc-install \"https://github.com/agzam/spec.el\")" \
+	--eval "(package-vc-install \"https://github.com/agzam/mutante.el\")"
 
 deps: $(ELPA_DIR)
 
 test: $(ELPA_DIR)
-	$(EMACS_BATCH) --directory . \
+	$(ISOLATED) $(EMACS_BATCH) --directory . --directory test \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
-	-l test/transcripto-tests.el \
-	-l test/transcripto-whisper-cpp-tests.el \
-	-l test/transcripto-ytdlp-tests.el \
-	-l test/transcripto-queue-tests.el \
-	-l test/transcripto-sources-tests.el \
-	-l test/transcripto-menu-tests.el \
+	$(foreach file,$(UNIT_TESTS),-l $(file)) \
 	--funcall buttercup-run
 
 # Embark is a test-only dependency: deps leaves it out so the unit tests prove
 # the package works without it, and this target installs it on demand.
-test-embark: $(ELPA_DIR)
+embark: $(ELPA_DIR)
 	$(EMACS_BATCH) \
 	--eval "(unless (package-installed-p 'embark) (package-refresh-contents) (package-install 'embark))"
-	$(EMACS_BATCH) --directory . \
+
+test-embark: embark
+	$(ISOLATED) $(EMACS_BATCH) --directory . --directory test \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
-	-l test/transcripto-embark-tests.el \
+	$(foreach file,$(EMBARK_TESTS),-l $(file)) \
 	--funcall buttercup-run
 
-# Fetches the tiny.en model into .models on the first run; the specs skip
-# themselves when whisper-cli or its jfk.wav sample is absent, as in CI.
+# make mutate FILE=transcripto.el DEFUNS='^transcripto--wrap-text$'
+# $(value DEFUNS) keeps the $ that anchors the regexp from make's expansion.
+# Only the Embark tests call the defuns of transcripto-embark.el.
+mutate: $(if $(filter transcripto-embark.el,$(FILE)),embark,$(ELPA_DIR))
+	$(ISOLATED) $(EMACS_BATCH) --directory . --directory test \
+	-l mutante -f mutante-batch-and-exit \
+	--jobs $(JOBS) --defuns '$(value DEFUNS)' $(FILE) \
+	-- $(if $(filter transcripto-embark.el,$(FILE)),$(EMBARK_TESTS),$(UNIT_TESTS))
+
+# Fetches the tiny.en model, and jfk.wav where whisper-cli came without it,
+# into .models on the first run.  Without whisper-cli, as in CI, the specs
+# skip themselves.
 test-integration: $(ELPA_DIR)
-	$(EMACS_BATCH) --directory . \
+	$(EMACS_BATCH) --directory . --directory test \
 	--eval "(setq buttercup-stack-frame-style 'omit)" \
 	-l test/transcripto-whisper-cpp-integration-tests.el \
 	--funcall buttercup-run
+
+# TRANSCRIPTO_KEYS_REV=origin/main types the same into that revision.  Evil is
+# a test-only dependency like Embark, installed on demand.
+test-keys: $(ELPA_DIR)
+	$(EMACS_BATCH) \
+	--eval "(unless (package-installed-p 'evil) (package-refresh-contents) (package-install 'evil))"
+	$(EMACS_BATCH) --directory . --directory test -l test/transcripto-keys.el -f transcripto-keys-main
 
 # batch-byte-compile exits 1 when any file fails; byte-compile-file only
 # returns nil, which a plain --eval would drop.

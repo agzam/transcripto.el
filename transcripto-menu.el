@@ -685,9 +685,13 @@ URLs are read one by one until an empty answer."
   "Format names shown on every item without formats of its own.")
 
 (defun transcripto-queue--tab-spec (n)
-  "Return the font-lock spec that aligns the Nth tab of a line to its column."
-  (list 'face nil 'display
-        (list 'space :align-to (nth (1- n) transcripto-queue--columns))))
+  "Return the font-lock spec that aligns the Nth tab of a line to its column.
+The tab is group 1 of the match.  After text that reaches the column
+already, it is two columns wide, so the fields stay apart."
+  (let ((column (nth (1- n) transcripto-queue--columns))
+        (at (save-excursion (goto-char (match-beginning 1)) (current-column))))
+    (list 'face nil 'display
+          (if (< at column) (list 'space :align-to column) '(space :width 2)))))
 
 (defun transcripto-queue--status-face ()
   "Return the face of the status word just matched."
@@ -780,15 +784,19 @@ A directory line yields one entry per media file, without the name."
     (let* ((source-p (or (transcripto--url-p source)
                          (transcripto-queue--path-like-p source)))
            (formats (transcripto-queue--parse-formats (or formats "")))
-           (sources (and source-p (transcripto-expand-sources (list source)))))
+           (sources (and source-p
+                         (condition-case err
+                             (transcripto-expand-sources (list source))
+                           (file-error (error-message-string err))))))
       (cond ((not source-p) (format "%S is neither a URL nor a path" source))
             ((stringp formats) formats)
+            ((stringp sources) sources)
             ((null sources) (format "no media files in %s" source))
             (t (mapcar (lambda (expanded)
                          (list expanded
                                (and (= 1 (length sources))
                                     (not (string-empty-p (or name "")))
-                                    (not (equal name (transcripto-queue--derived-name expanded)))
+                                    (not (equal name (string-trim (transcripto-queue--derived-name expanded))))
                                     name)
                                formats))
                        sources))))))
@@ -806,8 +814,9 @@ A directory line yields one entry per media file, without the name."
 
 (defun transcripto-queue--parse-buffer ()
   "Return the jobs the buffer describes, in order.
-A bad line signals a `user-error' with point left on it."
-  (let ((jobs nil) (seen nil) (origin (point)))
+A bad line signals a `user-error' with point left on it, before any job
+takes a name or formats from the buffer."
+  (let ((entries nil) (origin (point)))
     (goto-char (point-min))
     (while (not (eobp))
       (let ((line (buffer-substring-no-properties (line-beginning-position) (line-end-position))))
@@ -816,12 +825,11 @@ A bad line signals a `user-error' with point left on it."
             (when (stringp parsed)
               (user-error "%s" parsed))
             (dolist (entry parsed)
-              (unless (member (car entry) seen)
-                (push (car entry) seen)
-                (push (transcripto-queue--job-for entry) jobs))))))
+              (unless (assoc (car entry) entries)
+                (push entry entries))))))
       (forward-line 1))
     (goto-char origin)
-    (nreverse jobs)))
+    (mapcar #'transcripto-queue--job-for (nreverse entries))))
 
 (defun transcripto-queue--leave ()
   "Close the panel and bring the menu back, resumed when it was suspended."
@@ -861,7 +869,7 @@ else the line at point."
                                 (t (line-end-position))))))
     (save-excursion
       (goto-char start)
-      (while (and (<= (point) end) (not (eobp)))
+      (while (and (< (point) end) (not (eobp)))
         (when (transcripto-queue--item-line-p)
           (let* ((fields (split-string (buffer-substring-no-properties
                                         (line-beginning-position) (line-end-position))
@@ -893,14 +901,19 @@ goes back to the menu's -f."
                                            "\t")))))
   (unless (transcripto-queue--item-line-p)
     (user-error "Not on an item line"))
-  (transcripto-queue--set-field 1 (string-trim name)))
+  (let ((mark-active nil))
+    (transcripto-queue--set-field 1 (string-trim name))))
+
+(defun transcripto-queue--neighbor-item-p (n)
+  "Return non-nil when there is a line N lines away and it describes an item."
+  (save-excursion
+    (and (zerop (forward-line n)) (bolp) (transcripto-queue--item-line-p))))
 
 (defun transcripto-queue-move-down ()
   "Move the line at point one line down."
   (interactive)
   (let ((column (current-column)))
-    (when (and (transcripto-queue--item-line-p)
-               (save-excursion (forward-line 1) (transcripto-queue--item-line-p)))
+    (when (and (transcripto-queue--item-line-p) (transcripto-queue--neighbor-item-p 1))
       (forward-line 1)
       (transpose-lines 1)
       (forward-line -1)
@@ -910,8 +923,7 @@ goes back to the menu's -f."
   "Move the line at point one line up."
   (interactive)
   (let ((column (current-column)))
-    (when (and (transcripto-queue--item-line-p)
-               (save-excursion (forward-line -1) (transcripto-queue--item-line-p)))
+    (when (and (transcripto-queue--item-line-p) (transcripto-queue--neighbor-item-p -1))
       (transpose-lines 1)
       (forward-line -2)
       (move-to-column column))))

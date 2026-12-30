@@ -12,7 +12,11 @@
 ;;; Code:
 
 (require 'buttercup)
+(require 'dired)
+(require 'spec-test)
+(require 'test-check)
 (require 'transcripto-menu)
+(require 'transcripto-specs)
 
 ;;; Helpers
 
@@ -32,10 +36,17 @@
               file))
           names))
 
+(defun transcripto-menu-test--catch-failures ()
+  "Let a failure inside transient's code fail the spec that runs.
+transient puts a debugger of its own around that code, which would end
+the whole run instead."
+  (spy-on 'transient--exit-and-debug :and-call-fake #'buttercup--debugger))
+
 (defmacro transcripto-menu-test-with-setup (dir &rest body)
   "Run BODY with an empty queue, every program found and the models in DIR."
   (declare (indent 1))
   `(transcripto-menu-test-with-temp-dir ,dir
+     (transcripto-menu-test--catch-failures)
      (transcripto-menu-test--touch ,dir "ggml-large-v3-turbo.bin" "ggml-base.bin" "ggml-silero-v5.1.2.bin")
      (let ((transcripto--queue nil)
            (transcripto--current nil)
@@ -115,6 +126,52 @@
         (transcripto-menu-test--draft "/media/a.mp4")
         (transcripto-menu-test--render)
         (expect (funcall gates) :to-equal '(nil nil)))))
+
+  (it "binds each key to the command its label names"
+    (transcripto-menu-test-with-setup dir
+      (pcase-dolist (`(,prefix . ,keys)
+                     '((transcripto
+                        ("e" . transcripto-menu-edit-queue) ("n" . transcripto-menu-dry-run) ("l" . transcripto-log)
+                        ("K" . transcripto-cancel) ("M" . transcripto-models)
+                        ("-m" . transcripto-menu--model-infix) ("-l" . transcripto-menu--language)
+                        ("-t" . transcripto-menu--translate) ("-p" . transcripto-menu--vocabulary)
+                        ("-s" . transcripto-menu--skip-silence) ("-c" . transcripto-menu--cues)
+                        ("-o" . transcripto-menu--output) ("-a" . transcripto-menu--after)
+                        ("-F" . transcripto-menu--overwrite) ("-e" . transcripto-menu--captions)
+                        ("s" . transcripto-menu--srt) ("v" . transcripto-menu--vtt)
+                        ("t" . transcripto-menu--txt) ("o" . transcripto-menu--org))
+                       (transcripto-models
+                        ("d" . transcripto-whisper-cpp-download-model)
+                        ("v" . transcripto-whisper-cpp-download-vad-model)
+                        ("s" . transcripto-menu-set-default-model)
+                        ("c" . transcripto-menu-set-model-directory)
+                        ("o" . transcripto-menu-open-model-directory))))
+        (transcripto-menu-test--render prefix)
+        (let ((map (transient--make-transient-map)))
+          (expect (mapcar (lambda (key) (cons (car key) (lookup-key map (kbd (car key))))) keys)
+                  :to-equal keys)))))
+
+  (it "offers the models on disk next to the catalog, each once"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--touch dir "ggml-my-tuned.bin")
+      (transcripto-menu-test--render)
+      (let ((choices (funcall (oref (seq-find (lambda (obj) (eq (oref obj command) 'transcripto-menu--model-infix))
+                                              transient--suffixes)
+                                    choices))))
+        (expect choices :to-contain "my-tuned")
+        (expect (seq-difference transcripto-whisper-cpp-model-catalog choices) :to-be nil)
+        (expect (delete-dups (copy-sequence choices)) :to-equal choices))))
+
+  (it "greys translation, with the reason, for the models that cannot do it"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (pcase-dolist (`(,model ,label ,inapt)
+                     '(("base" "translate to English +-F" nil)
+                       ("tiny.en" "translate to English (English-only model) " t)
+                       ("large-v3-turbo" "translate to English (turbo cannot) " t)))
+        (let ((transcripto-whisper-cpp-default-model model))
+          (expect (transcripto-menu-test--render) :to-match (concat "\n -t " label))
+          (expect (and (transcripto-menu-test--inapt-p 'transcripto-menu--translate) t) :to-be inapt)))))
 
   (it "quotes up to three unfinished items and counts more"
     (transcripto-menu-test-with-setup dir
@@ -291,25 +348,83 @@
         (expect text :to-match "\n VAD (silero) +885 KB  on disk\n")
         (expect text :to-match "\n d download model…    v download VAD model    s set default model…    c set model directory…    o open in Dired"))))
 
+  (it "changes the default model for the session"
+    (transcripto-menu-test-with-setup dir
+      (spy-on 'completing-read :and-return-value "base")
+      (spy-on 'message)
+      (call-interactively #'transcripto-menu-set-default-model)
+      (expect (seq-take (spy-calls-args-for 'completing-read 0) 4)
+              :to-equal '("Default model: " ("base" "large-v3-turbo") nil t))
+      (expect transcripto-whisper-cpp-default-model :to-equal "base")
+      (expect 'message :to-have-been-called-with
+              "transcripto: default model is %s for this session; customize %s to keep it"
+              "base" 'transcripto-whisper-cpp-default-model)))
+
   (it "changes the model directory for the session and opens it in Dired"
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test-with-temp-dir other
         (transcripto-menu-test--touch other "ggml-tiny.bin")
         (spy-on 'read-directory-name :and-return-value other)
+        (spy-on 'message)
         (call-interactively #'transcripto-menu-set-model-directory)
         (expect transcripto-whisper-cpp-model-directory :to-equal (expand-file-name other))
+        (expect 'message :to-have-been-called-with
+                "transcripto: models are read from %s for this session; customize %s to keep it"
+                (abbreviate-file-name other) 'transcripto-whisper-cpp-model-directory)
         (expect (transcripto-menu-test--render 'transcripto-models)
                 :to-match (concat "\\`Models in " (regexp-quote (abbreviate-file-name other)) "\n tiny +75 MB  on disk\n"))
-        (let ((fresh (expand-file-name "fresh/" other)))
+        (let ((fresh (expand-file-name "fresh/models/" other)))
           (setq transcripto-whisper-cpp-model-directory fresh)
           (spy-on 'dired)
-          (transcripto-menu-open-model-directory)
+          (dotimes (_ 2) (transcripto-menu-open-model-directory))
           (expect (file-directory-p fresh) :to-be t)
           (expect 'dired :to-have-been-called-with fresh))
         (expect (oref (seq-find (lambda (obj) (eq (oref obj command) 'transcripto-menu-open-model-directory))
                                 transient--suffixes)
                       transient)
                 :to-be 'transient--do-quit-all)))))
+
+(describe "transcripto-menu--draft-count-label"
+  (it "counts the kinds of drafts there are"
+    (transcripto-menu-test-with-setup dir
+      (expect (transcripto-menu--draft-count-label) :to-be nil)
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (expect (transcripto-menu--draft-count-label) :to-equal "1 file")
+      (transcripto-menu-test--draft "https://x.com/v")
+      (transcripto-menu-test--draft "https://x.com/w")
+      (expect (transcripto-menu--draft-count-label) :to-equal "1 file and 2 URLs"))))
+
+(describe "transcripto-menu--output-default"
+  (it "names both places when files and URLs are drafted"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (transcripto-menu-test--draft "https://x.com/v")
+      (expect (transcripto-menu--output-default) :to-equal "next to each file, URLs to /dl/"))))
+
+(describe "transcripto-menu--tail"
+  (it "keeps the end of a string that is too wide, as much as fits behind an ellipsis"
+    (tc/checking "tail" 200
+        [string (gen/fmap #'string-join (gen/list (gen/elements '("a" "/" "." "日本" "ñ"))))
+         width (gen/choose 1 20)]
+      (let ((tail (transcripto-menu--tail string width)))
+        (if (<= (string-width string) width)
+            (expect tail :to-equal string)
+          (expect (string-width tail) :not :to-be-greater-than width)
+          (expect (substring tail 0 1) :to-equal "…")
+          (expect (string-suffix-p (substring tail 1) string) :to-be t)
+          ;; one character more would not fit
+          (expect (+ (string-width tail)
+                     (string-width (substring string (- (length tail)) (- (length string) (1- (length tail))))))
+                  :to-be-greater-than width))))))
+
+(describe "transcripto-menu--switch-label"
+  (it "lights the label of a switch that is on"
+    (let ((obj (transient-switch :argument "--srt")))
+      (oset obj value nil)
+      (expect (get-text-property 0 'face (transcripto-menu--switch-label obj "srt")) :to-be nil)
+      (oset obj value "--srt")
+      (expect (get-text-property 0 'face (transcripto-menu--switch-label obj "srt"))
+              :to-be 'transient-value))))
 
 (describe "transcripto-menu-problems"
   (it "checks the programs, the model file and the VAD file"
@@ -328,49 +443,59 @@
 
 ;;; From the menu to jobs
 
+(defconst transcripto-menu-test--choices
+  '((:model ("--model=base" . "base") ("--model=tiny.en" . "tiny.en") (nil))
+    (:language ("--language=fr" . "fr") (nil))
+    (:translate ("--translate" . t) (nil))
+    (:vocabulary-file ("--vocabulary=/my=notes.txt" . "/my=notes.txt") (nil))
+    (:vad ("--vad" . t) (nil . :off))
+    (:cues ("--cues=segment" . segment) ("--cues=paragraph" . paragraph) (nil))
+    (:captions ("--captions=any" . any) ("--captions=uploader" . uploader) ("--captions=off") (nil . uploader))
+    (:srt ("--srt" . srt) (nil))
+    (:vtt ("--vtt" . vtt) (nil))
+    (:txt ("--txt" . txt) (nil))
+    (:org ("--org" . org) (nil))
+    (:destination ("--output=/out=1/" . "/out=1/") (nil))
+    (:after ("--after=copy" . copy) ("--after=insert" . insert) ("--after=nothing") (nil . open))
+    (:force ("--overwrite" . t) (nil)))
+  "What each key may be set to, (ARGUMENT . VALUE) each; a nil ARGUMENT is unset.")
+
 (describe "transcripto-menu-apply"
-  (it "fills the options, formats, destination, after-action and force from the arguments"
-    (transcripto-menu-test-with-setup dir
-      (let ((job (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4")
-                                         transcripto-menu-test--args)))
-        (expect (transcripto-job-options job)
-                :to-equal '(:model "base" :language "fr" :translate t :vocabulary-file "/v.txt" :vad t
-                            :cues sentence :captions any))
-        (expect (transcripto-job-formats job) :to-equal '(srt org))
-        (expect (transcripto-job-destination job) :to-equal "/out/")
-        (expect (transcripto-job-after-action job) :to-equal 'copy)
-        (expect (transcripto-job-force job) :to-be t))))
+  (it "turns any set of arguments into the settings they name, in any order"
+    (tc/checking "arguments" 200
+        [picks (apply #'gen/tuple (mapcar (lambda (key) (gen/elements (cdr key))) transcripto-menu-test--choices))
+         turn (gen/choose 0 20)]
+      (let* ((args (delq nil (mapcar #'car picks)))
+             (cut (if args (mod turn (length args)) 0))
+             (job (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4")
+                                          (append (nthcdr cut args) (seq-take args cut))))
+             (value (seq-mapn (lambda (key pick) (cons (car key) (cdr pick))) transcripto-menu-test--choices picks))
+             (options (transcripto-job-options job)))
+        (expect options :to-conform-to :transcripto/options)
+        (dolist (key '(:model :language :translate :vocabulary-file :cues :captions))
+          (expect (plist-get options key) :to-equal (alist-get key value))
+          (expect (and (plist-member options key) t) :to-be (and (alist-get key value) t)))
+        ;; the queue fills in a missing :vad, so an unset switch says so
+        (expect (plist-member options :vad) :to-be-truthy)
+        (expect (plist-get options :vad) :to-be (eq (alist-get :vad value) t))
+        (expect (transcripto-job-formats job)
+                :to-equal (seq-keep (lambda (key) (alist-get key value)) '(:srt :vtt :txt :org)))
+        (expect (transcripto-job-destination job) :to-equal (alist-get :destination value))
+        (expect (transcripto-job-after-action job) :to-be (alist-get :after value))
+        (expect (transcripto-job-force job) :to-be (alist-get :force value)))))
 
   (it "keeps the formats of a job that has its own"
     (transcripto-menu-test-with-setup dir
       (let ((job (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4" :formats '(vtt))
                                          transcripto-menu-test--args)))
-        (expect (transcripto-job-formats job) :to-equal '(vtt)))))
-
-  (it "leaves unset arguments out, with uploader captions and open for every source"
-    (transcripto-menu-test-with-setup dir
-      (let ((args '("--model=base" "--txt")))
-        (let ((file (transcripto-menu-apply (transcripto-job-for-file "/media/a.mp4") args))
-              (url (transcripto-menu-apply (transcripto-job-for-url "https://x.com/v") args)))
-          ;; :vad nil is explicit: the queue would fill in the setting otherwise
-          (expect (transcripto-job-options file) :to-equal '(:model "base" :vad nil :captions uploader))
-          (expect (transcripto-job-after-action file) :to-equal 'open)
-          (expect (transcripto-job-after-action url) :to-equal 'open)
-          (expect (transcripto-job-destination url) :to-be nil)
-          (expect (transcripto-job-force url) :to-be nil)))))
-
-  (it "turns captions off and an explicit nothing into no after-action"
-    (transcripto-menu-test-with-setup dir
-      (let ((job (transcripto-menu-apply (transcripto-job-for-url "https://x.com/v")
-                                         '("--captions=off" "--after=nothing" "--txt"))))
-        (expect (plist-member (transcripto-job-options job) :captions) :to-be nil)
-        (expect (transcripto-job-after-action job) :to-be nil)))))
+        (expect (transcripto-job-formats job) :to-equal '(vtt))))))
 
 (describe "the after-action reader"
   (it "cycles through every choice from a writable buffer and skips insert from a read-only one"
     ;; The :around method of `transient-infix-read' redraws the menu,
     ;; which needs a live transient; there is none here.
     (spy-on 'transient--show)
+    (transcripto-menu-test--catch-failures)
     (let ((obj (transcripto-menu-after :argument-format "--after=%s"
                                        :choices '("open" "insert" "copy" "nothing"))))
       (with-temp-buffer
@@ -438,7 +563,20 @@
         (expect (transcripto-job-destination draft) :to-equal "/out/")
         (expect (transcripto-job-status draft) :to-equal 'draft)))))
 
+(describe "transcripto-menu-edit-queue"
+  (it "opens the panel with the formats switched on in the menu"
+    (spy-on 'transient-args :and-return-value transcripto-menu-test--args)
+    (spy-on 'transcripto-queue)
+    (transcripto-menu-edit-queue)
+    (expect 'transcripto-queue :to-have-been-called-with '("srt" "org"))))
+
 ;;; Entry commands
+
+(defun transcripto-menu-test--opening ()
+  "Call `transcripto' and return what it says about the sources it adds."
+  (spy-on 'message)
+  (call-interactively #'transcripto)
+  (apply #'format (spy-calls-args-for 'message 0)))
 
 (describe "transcripto"
   (before-each
@@ -456,6 +594,29 @@
       (expect 'message :to-have-been-called-with "transcripto: %s from %s%s" "1 item" "this buffer" "")
       (expect 'transient-setup :to-have-been-called-with 'transcripto)))
 
+  (it "says where the sources come from"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--touch dir "a.mp4" "b.mp4")
+      (with-current-buffer (dired-noselect dir)
+        (unwind-protect
+            (progn
+              (dired-mark-files-regexp "mp4\\'")
+              (expect (transcripto-menu-test--opening) :to-equal "transcripto: 2 items from Dired marks"))
+          (kill-buffer)))
+      (with-temp-buffer
+        (setq buffer-file-name "/notes/talk.org")
+        (insert "https://a.com/1")
+        (goto-char 3)
+        (expect (transcripto-menu-test--opening) :to-equal "transcripto: 1 item from URL at point")
+        (setq buffer-file-name nil)
+        ;; a URL at point that is no source is not where they come from
+        (erase-buffer)
+        (insert "mailto:me@x.com")
+        (goto-char 3)
+        (let ((kill-ring '("https://b.com/2"))
+              (interprogram-paste-function nil))
+          (expect (transcripto-menu-test--opening) :to-equal "transcripto: 1 item from the kill ring")))))
+
   (it "opens the menu on an empty queue when the context offers nothing"
     (transcripto-menu-test-with-setup dir
       (let ((kill-ring nil) (interprogram-paste-function nil))
@@ -468,7 +629,7 @@
     (transcripto-menu-test-with-setup dir
       (spy-on 'message)
       (with-temp-buffer
-        (insert "https://a.com/1\nnot a source\nhttps://b.com/2\n")
+        (insert "https://a.com/1\nnot a source\n  \nhttps://b.com/2\n")
         (let ((transient-mark-mode t))
           (push-mark (point-min) t t)
           (goto-char (point-max))
@@ -476,6 +637,13 @@
       (expect (length (transcripto-drafts)) :to-equal 2)
       (expect 'message :to-have-been-called-with "transcripto: %s from %s%s" "2 items" "the region"
               ", 1 line dropped"))))
+
+(describe "transcripto-menu-add"
+  (it "returns the drafts it added"
+    (transcripto-menu-test-with-setup dir
+      (let ((added (transcripto-menu-add '("/media/a.mp4" "/media/b.mp4") "a test")))
+        (expect added :to-equal (transcripto-drafts))
+        (expect (length added) :to-equal 2)))))
 
 (describe "transcripto-directory"
   (before-each
@@ -489,6 +657,12 @@
         (expect (mapcar #'transcripto-job-source-string (transcripto-drafts)) :to-equal (list a c))
         (expect 'transient-setup :to-have-been-called-with 'transcripto))))
 
+  (it "takes a directory whose media all sit in its subdirectories"
+    (transcripto-menu-test-with-setup dir
+      (let ((files (transcripto-menu-test--touch dir "sub/c.wav")))
+        (transcripto-directory dir)
+        (expect (mapcar #'transcripto-job-source-string (transcripto-drafts)) :to-equal files))))
+
   (it "refuses a directory without media"
     (transcripto-menu-test-with-setup dir
       (transcripto-menu-test--touch dir "notes.txt")
@@ -501,9 +675,13 @@
 
   (it "queues a draft per URL and opens the menu"
     (transcripto-menu-test-with-setup dir
+      (spy-on 'message)
       (transcripto-url '("https://a.com/1" "https://b.com/2"))
+      (expect 'message :to-have-been-called-with "transcripto: %s from %s%s" "2 items" "the URLs" "")
+      (transcripto-url '("https://c.com/3"))
+      (expect 'message :to-have-been-called-with "transcripto: %s from %s%s" "1 item" "the URL" "")
       (expect (mapcar #'transcripto-job-source-string (transcripto-drafts))
-              :to-equal '("https://a.com/1" "https://b.com/2"))
+              :to-equal '("https://a.com/1" "https://b.com/2" "https://c.com/3"))
       (expect 'transient-setup :to-have-been-called-with 'transcripto)))
 
   (it "reads its URLs interactively"
@@ -544,7 +722,289 @@
        (when (get-buffer transcripto-queue-buffer-name)
          (kill-buffer transcripto-queue-buffer-name)))))
 
+(defun transcripto-menu-test--fill-panel (text)
+  "Make TEXT the panel's, with point at its start."
+  (erase-buffer)
+  (insert text)
+  (goto-char (point-min)))
+
+(defconst transcripto-menu-test--panel-row
+  (gen/frequency
+   [[4 (gen/fmap (lambda (fields) (string-join fields "\t"))
+                 (gen/tuple (gen/elements '("/media/a.mp4" "https://x.com/v"))
+                            (gen/elements '("a" "my talk" ""))
+                            (gen/elements '("srt" "srt txt" ""))
+                            (gen/elements '("draft" "done"))))]
+    [1 (gen/elements '("/media/b.mp4" "/media/c.mp4\tc" "# source\tname" "" "  "))]])
+  "Generator of panel lines: items with all fields or some, comments, blank ones.")
+
+(defun transcripto-menu-test--item-p (row)
+  "Return non-nil when the panel line ROW describes an item."
+  (not (or (string-prefix-p "#" row) (string-blank-p row))))
+
+(describe "the lines of the queue panel"
+  (it "parse to entries or to a problem, never to an error"
+    (transcripto-menu-test-with-setup dir
+      (let ((transcripto-queue--default-formats '("srt" "txt"))
+            (default-directory dir))
+        (stest/checking 'transcripto-queue--parse-line '(:spec-test-check/opts (:num-tests 200))))))
+
+  (it "say what is wrong with a directory that is missing or holds no media"
+    (transcripto-menu-test-with-setup dir
+      (transcripto-menu-test--touch dir "notes/a.org")
+      (let ((notes (expand-file-name "notes/" dir)))
+        (expect (transcripto-queue--parse-line notes) :to-equal (concat "no media files in " notes))
+        (expect (transcripto-queue--parse-line "/nowhere/raw/")
+                :to-match "[Nn]o such file or directory, /nowhere/raw"))))
+
+  (it "read back as the jobs they show"
+    (transcripto-menu-test-with-panel dir
+      (tc/checking "round trip" 100
+          [jobs (gen/fmap
+                 (lambda (jobs) (seq-uniq jobs (lambda (a b) (equal (aref a 0) (aref b 0)))))
+                 (gen/list
+                  (gen/tuple (gen/elements '("/media/a.mp4" "/media/ b .mp4" "/media/c d.mp4" "https://x.com/v"
+                                             "https://x.com/w?list=1#x"))
+                             (gen/elements '(nil "talk" "My talk"))
+                             (gen/elements '(nil (org) (txt srt) (srt vtt txt org)))
+                             (gen/elements '(draft queued running done failed skipped)))))]
+        (setq transcripto--queue nil)
+        (dolist (job jobs)
+          (seq-let (source name formats status) job
+            (transcripto-menu-test--draft source :name name :formats formats :status status)))
+        (let ((snapshot (lambda ()
+                          (mapcar (lambda (job)
+                                    (list job (transcripto-job-name job) (transcripto-job-formats job)
+                                          (transcripto-job-status job)))
+                                  (transcripto-jobs)))))
+          (let ((before (funcall snapshot)))
+            (transcripto-queue--render)
+            (setq transcripto--queue (transcripto-queue--parse-buffer))
+            (expect (funcall snapshot) :to-equal before))))))
+
+  (it "take no name from a file whose own begins or ends with a space"
+    (transcripto-menu-test-with-setup dir
+      (expect (transcripto-queue--parse-line "/media/ b .mp4\tb\torg\tdraft")
+              :to-equal '(("/media/ b .mp4" nil (org))))))
+
+  (it "change nothing in the queue when one of them is refused"
+    (transcripto-menu-test-with-panel dir
+      (let ((job (transcripto-menu-test--draft "/media/a.mp4" :name "talk")))
+        (transcripto-menu-test--fill-panel "/media/a.mp4\trenamed\torg\tdraft\nhello world\n")
+        (expect (transcripto-queue-submit) :to-throw 'user-error)
+        (expect (transcripto-job-name job) :to-equal "talk")
+        (expect (transcripto-job-formats job) :to-be nil)
+        (expect (transcripto-jobs) :to-equal (list job)))))
+
+  (it "keep point where it was when they are read"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--fill-panel "/media/a.mp4\n/media/b.mp4\n")
+      (goto-char 5)
+      (transcripto-queue--parse-buffer)
+      (expect (point) :to-equal 5))))
+
+(describe "a field edit in the queue panel"
+  (it "sets the field on the item lines it covers and on no other line"
+    (transcripto-menu-test-with-panel dir
+      (tc/checking "edit" 200
+          [rows (gen/not-empty (gen/list transcripto-menu-test--panel-row))
+           place (gen/tuple gen/nat gen/nat)
+           mark (gen/tuple gen/nat gen/nat)
+           scope (gen/elements '(line region every-line))
+           field (gen/elements '(1 2))]
+        (transcripto-menu-test--fill-panel (concat (string-join rows "\n") "\n"))
+        (let* ((transient-mark-mode t)
+               (at (lambda (place)
+                     (goto-char (point-min))
+                     (forward-line (mod (aref place 0) (length rows)))
+                     (+ (point) (mod (aref place 1) (1+ (- (line-end-position) (point)))))))
+               (start (funcall at mark))
+               (point (funcall at place))
+               (covered (lambda (row)
+                          (goto-char (point-min))
+                          (forward-line row)
+                          (pcase scope
+                            ('every-line t)
+                            ('region (and (< (line-beginning-position) (max start point))
+                                          (<= (min start point) (line-end-position))))
+                            ('line (<= (line-beginning-position) point (line-end-position))))))
+               (covers (mapcar covered (number-sequence 0 (1- (length rows))))))
+          (goto-char point)
+          (if (and (eq scope 'region) (/= start point))
+              (push-mark start t t)
+            (deactivate-mark))
+          (unless (and (eq scope 'region) (= start point))
+            (transcripto-queue--set-field field "NEW" (eq scope 'every-line))
+            (expect (split-string (buffer-substring-no-properties (point-min) (point-max)) "\n")
+                    :to-equal
+                    (append (seq-mapn (lambda (row cover)
+                                        (if (not (and cover (transcripto-menu-test--item-p row)))
+                                            row
+                                          (let ((fields (split-string row "\t")))
+                                            (string-join
+                                             (seq-map-indexed (lambda (old i) (if (= i field) "NEW" old))
+                                                              (append fields (make-list (- 4 (length fields)) "")))
+                                             "\t"))))
+                                      rows covers)
+                            '(""))))))))
+
+  (it "leaves out the line at whose start the region ends"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--fill-panel "/media/a.mp4\ta\tsrt\n/media/b.mp4\tb\tsrt\n")
+      (let ((transient-mark-mode t))
+        (push-mark (point) t t)
+        (forward-line 1)
+        (transcripto-queue-set-formats '("org"))
+        (expect (transcripto-menu-test--panel-lines)
+                :to-equal '("/media/a.mp4 | a | org | " "/media/b.mp4 | b | srt")))))
+
+  (it "names the item at point alone, whatever the region holds"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--fill-panel "/media/a.mp4\ta\n/media/b.mp4\tb\n")
+      (let ((transient-mark-mode t))
+        (push-mark (point-max) t t)
+        (transcripto-queue-set-name " first ")
+        (expect (transcripto-menu-test--panel-lines)
+                :to-equal '("/media/a.mp4 | first |  | " "/media/b.mp4 | b")))))
+
+  (it "offers the current name and refuses a line without an item"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--fill-panel "# source\tname\n/media/a.mp4\ttalk\n")
+      (expect (transcripto-queue-set-name "x") :to-throw 'user-error '("Not on an item line"))
+      (forward-line 1)
+      (forward-char 3)
+      (spy-on 'read-string :and-return-value "keynote")
+      (call-interactively #'transcripto-queue-set-name)
+      (expect 'read-string :to-have-been-called-with "Output name: " "talk")
+      (expect (transcripto-menu-test--panel-lines)
+              :to-equal '("# source | name" "/media/a.mp4 | keynote |  | "))))
+
+  (it "reads the formats, every line with the prefix argument"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--fill-panel "/media/a.mp4\ta\tsrt\n/media/b.mp4\tb\tsrt\n")
+      (spy-on 'completing-read-multiple :and-return-value '("txt" "org"))
+      (call-interactively #'transcripto-queue-set-formats)
+      (expect 'completing-read-multiple :to-have-been-called-with
+              "Formats (empty for the menu's srt txt): " '("srt" "vtt" "txt" "org"))
+      (expect (transcripto-menu-test--panel-lines)
+              :to-equal '("/media/a.mp4 | a | txt org | " "/media/b.mp4 | b | srt"))
+      (let ((current-prefix-arg '(4)))
+        (call-interactively #'transcripto-queue-set-formats))
+      (expect (nth 1 (transcripto-menu-test--panel-lines)) :to-equal "/media/b.mp4 | b | txt org | "))))
+
+(describe "a move in the queue panel"
+  (it "swaps the item with its neighbor, point along, and stops at any other line"
+    (transcripto-menu-test-with-panel dir
+      (tc/checking "move" 200
+          [rows (gen/not-empty (gen/list transcripto-menu-test--panel-row))
+           place (gen/tuple gen/nat gen/nat)
+           down gen/boolean
+           end (gen/elements '("\n" ""))]
+        (transcripto-menu-test--fill-panel (concat (string-join rows "\n") end))
+        (let* ((row (mod (aref place 0) (length rows)))
+               (other (if down (1+ row) (1- row)))
+               (line (nth row rows))
+               (column (mod (aref place 1) (1+ (length line))))
+               (moves (and (<= 0 other) (nth other rows)
+                           (transcripto-menu-test--item-p line)
+                           (transcripto-menu-test--item-p (nth other rows)))))
+          (forward-line row)
+          (forward-char column)
+          (if down (transcripto-queue-move-down) (transcripto-queue-move-up))
+          (expect (line-number-at-pos) :to-equal (1+ (if moves other row)))
+          (expect (- (point) (line-beginning-position)) :to-equal column)
+          (expect (split-string (string-trim-right (buffer-substring-no-properties (point-min) (point-max)) "\n+") "\n")
+                  :to-equal
+                  (split-string (string-trim-right
+                                 (string-join (seq-map-indexed (lambda (old i)
+                                                                 (cond ((not moves) old)
+                                                                       ((= i row) (nth other rows))
+                                                                       ((= i other) line)
+                                                                       (t old)))
+                                                               rows)
+                                              "\n")
+                                 "\n+")
+                                "\n")))))))
+
+(describe "a move past the ends of the queue panel"
+  (it "changes nothing on the first line or on a last line without a newline"
+    (transcripto-menu-test-with-panel dir
+      (let ((text "/media/a.mp4\ta\n/media/b.mp4\tb"))
+        (transcripto-menu-test--fill-panel text)
+        (transcripto-queue-move-up)
+        (expect (buffer-string) :to-equal text)
+        (forward-line 1)
+        (transcripto-queue-move-down)
+        (expect (buffer-string) :to-equal text)))))
+
+(describe "transcripto-queue--compute-columns"
+  (it "fits each column to its widest field, within the bounds of the source column"
+    (expect (transcripto-queue--compute-columns '(("a" "b" "c" "a long status"))) :to-equal '(10 16 25))
+    (expect (transcripto-queue--compute-columns (list (list "a source" "a name" "srt vtt txt org" "draft")))
+            :to-equal '(10 18 35))
+    (expect (transcripto-queue--compute-columns (list (list (make-string 100 ?a) "b" "c" "d")))
+            :to-equal '(74 80 89))))
+
 (describe "the queue panel"
+  (it "colors each status and leaves the tabs plain"
+    (transcripto-menu-test-with-panel dir
+      (let ((statuses '(draft queued running done failed skipped)))
+        (dolist (status statuses)
+          (transcripto-menu-test--draft (format "/media/%s.mp4" status) :status status))
+        (transcripto-queue--render)
+        (expect (mapcar (lambda (status)
+                          (transcripto-menu-test--panel-goto (format "/%s\\.mp4" status))
+                          (end-of-line)
+                          (get-text-property (1- (point)) 'face))
+                        statuses)
+                :to-equal '(default shadow warning success error shadow))
+        (search-backward "\t")
+        (expect (get-text-property (point) 'face) :to-be nil))))
+
+  (it "leaves a gap after a source that runs past the source column"
+    (transcripto-menu-test-with-panel dir
+      (dolist (width '(72 73 74 100))
+        (transcripto-menu-test--draft (concat "/" (make-string (- width 5) ?a) ".mp4") :name "talk"))
+      (transcripto-queue--render)
+      (expect (mapcar (lambda (_)
+                        (forward-line 1)
+                        (search-forward "\t")
+                        (prog1 (get-text-property (1- (point)) 'display) (beginning-of-line)))
+                      (progn (goto-char (point-min)) (transcripto-jobs)))
+              :to-equal '((space :align-to 74) (space :align-to 74) (space :width 2) (space :width 2)))))
+
+  (it "keeps point on its line when it draws the queue again"
+    (transcripto-menu-test-with-panel dir
+      (dolist (file '("/media/a.mp4" "/media/b.mp4" "/media/c.mp4"))
+        (transcripto-menu-test--draft file))
+      (transcripto-queue--render)
+      (expect (line-number-at-pos) :to-equal 2)
+      (transcripto-menu-test--panel-goto "c\\.mp4")
+      (transcripto-queue--render)
+      (expect (line-number-at-pos) :to-equal 4)
+      (goto-char (point-min))
+      (transcripto-queue--render)
+      (expect (line-number-at-pos) :to-equal 2)))
+
+  (it "shows `transcripto-formats' when no menu opened it"
+    (transcripto-menu-test-with-panel dir
+      (transcripto-menu-test--draft "/media/a.mp4")
+      (let ((transcripto-formats '(vtt org)))
+        (transcripto-queue)
+        (expect (nth 1 (transcripto-menu-test--panel-lines)) :to-equal "/media/a.mp4 | a | vtt org | draft"))))
+
+  (it "names its keys in the header line, each bound to what it says"
+    (transcripto-menu-test-with-panel dir
+      (expect (substring-no-properties (string-join header-line-format))
+              :to-equal " transcripto queue │ C-c C-c submit │ C-c C-k abort │ C-c C-f formats │ C-c C-n name │ M-up M-down move")
+      (pcase-dolist (`(,key . ,command) '(("C-c C-c" . transcripto-queue-submit) ("C-c C-k" . transcripto-queue-abort)
+                                          ("C-c C-f" . transcripto-queue-set-formats)
+                                          ("C-c C-n" . transcripto-queue-set-name)
+                                          ("M-<up>" . transcripto-queue-move-up)
+                                          ("M-<down>" . transcripto-queue-move-down)
+                                          ("TAB" . transcripto-queue-next-field)))
+        (expect (key-binding (kbd key)) :to-be command))))
+
   (it "renders a comment row and one aligned line per job"
     (transcripto-menu-test-with-panel dir
       (expect (transcripto-menu-test--panel-lines) :to-equal '("# source | name | formats | status"))
@@ -643,6 +1103,13 @@
         (expect 'transient-resume :to-have-been-called)
         (expect 'transient-setup :not :to-have-been-called))))
 
+  (it "opens the menu anew when another menu is on the stack"
+    (transcripto-menu-test-with-panel dir
+      (let ((transient--stack (list (list 'other-menu nil nil))))
+        (transcripto-queue-abort)
+        (expect 'transient-resume :not :to-have-been-called)
+        (expect 'transient-setup :to-have-been-called-with 'transcripto))))
+
   (it "moves lines, sets fields on the region or every line, and hops between fields"
     (transcripto-menu-test-with-panel dir
       (dolist (file '("/media/a.mp4" "/media/b.mp4" "/media/c.mp4"))
@@ -693,4 +1160,8 @@
         (expect (nth 2 (transcripto-menu-test--panel-lines)) :to-equal "/media/b.mp4")))))
 
 (provide 'transcripto-menu-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("stest/" . "spec-test-") ("gen/" . "test-check-gen-") ("tc/" . "test-check-"))
+;; End:
 ;;; transcripto-menu-tests.el ends here

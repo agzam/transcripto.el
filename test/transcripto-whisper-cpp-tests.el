@@ -9,6 +9,10 @@
 ;;; Code:
 
 (require 'buttercup)
+(require 'json)
+(require 'spec-test)
+(require 'test-check)
+(require 'transcripto-specs)
 (require 'transcripto-whisper-cpp)
 
 ;;; Helpers
@@ -60,9 +64,9 @@
 Return the job and its segments as a cons."
   (transcripto-whisper-cpp-test-with-temp-dir dir
     (copy-file transcripto-whisper-cpp-test--fixture (expand-file-name "talk.json" dir))
-    (let* ((transcripto-language (or language "auto"))
-           (job (apply #'transcripto-whisper-cpp-test--job
-                       (expand-file-name "talk.wav" dir) options)))
+    (let ((transcripto-language (or language "auto"))
+          (job (transcripto-whisper-cpp-test--job (expand-file-name "talk.wav" dir))))
+      (setf (transcripto-job-options job) options)
       (cons job (transcripto-whisper-cpp-parse job)))))
 
 (defun transcripto-whisper-cpp-test--finish (command part file &optional retry-url)
@@ -78,7 +82,7 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
                                process event part file retry-url)
                               (setq done t)))
     (while (not done)
-      (accept-process-output nil 0.1))))
+      (accept-process-output nil 0.01))))
 
 (defconst transcripto-whisper-cpp-test--killed-command '("sh" "-c" "kill -9 $$")
   "A command that dies by SIGKILL, the way an endpoint agent ends curl.")
@@ -106,10 +110,6 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
     (let ((transcripto-language "fr"))
       (expect (transcripto-whisper-cpp-test--value (transcripto-whisper-cpp-test--argv) "-l")
               :to-equal "fr")))
-
-  (it "adds -tr only for translation"
-    (expect (member "-tr" (transcripto-whisper-cpp-test--argv :translate t)) :to-be-truthy)
-    (expect (member "-tr" (transcripto-whisper-cpp-test--argv)) :to-be nil))
 
   (it "appends `transcripto-whisper-cpp-extra-arguments' after the fixed flags"
     (let ((transcripto-whisper-cpp-extra-arguments '("-t" "8" "-ng")))
@@ -153,27 +153,25 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
                    "--prompt")
                   :to-equal "Emacs")))))
 
-  (it "turns VAD on with the model file"
-    (let ((argv (transcripto-whisper-cpp-test--argv :vad t)))
-      (expect (member "--vad" argv) :to-be-truthy)
-      (expect (transcripto-whisper-cpp-test--value argv "-vm")
-              :to-equal "/models/ggml-silero-v5.1.2.bin"))
-    (expect (member "--vad" (transcripto-whisper-cpp-test--argv)) :to-be nil))
-
-  (it "passes the time range in milliseconds"
-    (let ((argv (transcripto-whisper-cpp-test--argv :offset 1500 :duration 30000)))
-      (expect (transcripto-whisper-cpp-test--value argv "-ot") :to-equal "1500")
-      (expect (transcripto-whisper-cpp-test--value argv "-d") :to-equal "30000")))
-
-  (it "passes either end of the range on its own"
-    (let ((argv (transcripto-whisper-cpp-test--argv :duration 30000)))
-      (expect (member "-ot" argv) :to-be nil)
-      (expect (transcripto-whisper-cpp-test--value argv "-d") :to-equal "30000")))
-
   (it "puts the cue length before the split-on-word switch"
     (let ((argv (transcripto-whisper-cpp-test--argv :max-len 40)))
       (expect (transcripto-whisper-cpp-test--value argv "-ml") :to-equal "40")
       (expect (member "-sow" (member "-ml" argv)) :to-be-truthy)))
+
+  (it "adds the flag of each option and changes nothing else in the argv"
+    (spy-on 'transcripto-whisper-cpp--vocabulary)
+    (tc/checking "argv" 200 [options (s/gen :transcripto/options)]
+      (let ((lines (lambda (&rest first)
+                     (concat (string-join (apply #'transcripto-whisper-cpp-test--argv (append first options)) "\n")
+                             "\n"))))
+        (expect (funcall lines) :to-equal (funcall lines :cues nil :captions nil))
+        (pcase-dolist (`(,key . ,flags) '((:translate . "-tr\n")
+                                          (:vad . "--vad\n-vm\n/models/ggml-silero-v5.1.2.bin\n")
+                                          (:offset . "-ot\n%d\n") (:duration . "-d\n%d\n") (:max-len . "-ml\n%d\n")))
+          (when-let* ((value (plist-get options key))
+                      (flags (format flags value)))
+            (expect (funcall lines) :to-match (regexp-quote flags))
+            (expect (string-replace flags "" (funcall lines)) :to-equal (funcall lines key nil)))))))
 
   (it "derives the output base from the wav path"
     (let ((transcripto-whisper-cpp-model-directory "/models"))
@@ -242,7 +240,32 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
 
 ;;; Parsing
 
+(describe "transcripto-whisper-cpp--read-json"
+  (it "reads what whisper-cli writes in the shape the parser expects"
+    (expect (transcripto-whisper-cpp--read-json transcripto-whisper-cpp-test--fixture)
+            :to-conform-to :whisper/document)))
+
 (describe "transcripto-whisper-cpp-parse"
+  (it "returns the segments whisper-cli wrote, their texts trimmed"
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (tc/checking "json" (:num-tests 100 :max-size 20) [segments (s/gen :transcripto/segments)]
+        (let ((tuples (transcripto-whisper-cpp-test--tuples segments))
+              (coding-system-for-write 'utf-8-unix)
+              (json-encoding-pretty-print nil))
+          (with-temp-file (expand-file-name "talk.json" dir)
+            (insert (json-encode
+                     `((result . ((language . "en")))
+                       (transcription
+                        . ,(vconcat
+                            (mapcar (pcase-lambda (`(,start ,end ,text))
+                                      `((offsets . ((from . ,start) (to . ,end))) (text . ,text)))
+                                    tuples)))))))
+          (expect (transcripto-whisper-cpp-test--tuples
+                   (transcripto-whisper-cpp-parse
+                    (transcripto-whisper-cpp-test--job (expand-file-name "talk.wav" dir))))
+                  :to-equal (mapcar (pcase-lambda (`(,start ,end ,text)) (list start end (string-trim text)))
+                                    tuples))))))
+
   (it "reads offsets and trimmed text from the JSON next to the wav"
     (let ((segments (cdr (transcripto-whisper-cpp-test--parse '(:language "en")))))
       (expect (length segments) :to-equal 6)
@@ -257,6 +280,11 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
   (it "records the detected language when auto comes from `transcripto-language'"
     (let ((job (car (transcripto-whisper-cpp-test--parse nil "auto"))))
       (expect (plist-get (transcripto-job-options job) :detected-language) :to-equal "en")))
+
+  (it "records it on the job alone, not in an options list that other jobs share"
+    (let ((options (list :language "auto")))
+      (transcripto-whisper-cpp-test--parse options)
+      (expect options :to-equal '(:language "auto"))))
 
   (it "leaves the options alone when the job named a language"
     (let ((job (car (transcripto-whisper-cpp-test--parse '(:language "en")))))
@@ -279,12 +307,12 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
     (transcripto-whisper-cpp-test-with-temp-dir dir
       (let ((transcripto-whisper-cpp-model-directory dir))
         (expect (transcripto-whisper-cpp-download-model "tiny.en") :to-be 'fake-process)
-        (let ((command (plist-get (spy-calls-args-for 'make-process 0) :command)))
-          (expect (car command) :to-equal "curl")
-          (expect (car (last command))
-                  :to-equal "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin")
-          (expect (transcripto-whisper-cpp-test--value command "--output")
-                  :to-equal (expand-file-name "ggml-tiny.en.bin.part" dir))))))
+        (let ((args (spy-calls-args-for 'make-process 0)))
+          (expect (plist-get args :name) :to-equal "transcripto-download")
+          (expect (plist-get args :command)
+                  :to-equal (list "curl" "--location" "--fail" "--silent" "--show-error"
+                                  "--output" (expand-file-name "ggml-tiny.en.bin.part" dir)
+                                  "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"))))))
 
   (it "sends what curl prints through the log filter, not a process buffer"
     (spy-on 'make-process :and-return-value 'fake-process)
@@ -295,14 +323,29 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
           (expect (plist-get args :filter) :to-be #'transcripto--process-filter)
           (expect (plist-member args :buffer) :to-be nil)))))
 
-  (it "keeps a model already on disk unless forced"
+  (it "keeps a model already on disk, and says so, unless forced"
     (spy-on 'make-process :and-return-value 'fake-process)
+    (spy-on 'message :and-return-value "shown")
     (transcripto-whisper-cpp-test-with-temp-dir dir
-      (let ((transcripto-whisper-cpp-model-directory dir))
-        (write-region "" nil (expand-file-name "ggml-tiny.en.bin" dir) nil 'silent)
+      (let ((transcripto-whisper-cpp-model-directory dir)
+            (file (expand-file-name "ggml-tiny.en.bin" dir)))
+        (write-region "" nil file nil 'silent)
         (expect (transcripto-whisper-cpp-download-model "tiny.en") :to-be nil)
         (expect 'make-process :not :to-have-been-called)
+        (expect 'message :to-have-been-called-with "transcripto: %s is already there" file)
         (expect (transcripto-whisper-cpp-download-model "tiny.en" 'force) :to-be 'fake-process))))
+
+  (it "reads the name with the default model offered, and the force flag from the prefix argument"
+    (spy-on 'completing-read :and-return-value "tiny.en")
+    (spy-on 'make-process :and-return-value 'fake-process)
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((transcripto-whisper-cpp-model-directory dir)
+            (transcripto-whisper-cpp-default-model "base"))
+        (write-region "" nil (expand-file-name "ggml-tiny.en.bin" dir) nil 'silent)
+        (expect (call-interactively #'transcripto-whisper-cpp-download-model) :to-be nil)
+        (expect (car (last (spy-calls-args-for 'completing-read 0))) :to-equal "base")
+        (let ((current-prefix-arg '(4)))
+          (expect (call-interactively #'transcripto-whisper-cpp-download-model) :to-be 'fake-process)))))
 
   (it "creates the model directory"
     (spy-on 'make-process :and-return-value 'fake-process)
@@ -324,7 +367,20 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
         (let ((command (plist-get (spy-calls-args-for 'make-process 0) :command)))
           (expect (car (last command)) :to-equal transcripto-whisper-cpp-vad-model-url)
           (expect (transcripto-whisper-cpp-test--value command "--output")
-                  :to-equal (expand-file-name "ggml-silero-v5.1.2.bin.part" dir)))))))
+                  :to-equal (expand-file-name "ggml-silero-v5.1.2.bin.part" dir))))))
+
+  (it "keeps a model already on disk, and says so, unless forced"
+    (spy-on 'make-process :and-return-value 'fake-process)
+    (spy-on 'message :and-return-value "shown")
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let* ((transcripto-whisper-cpp-model-directory dir)
+             (transcripto-whisper-cpp-vad-model "vad.bin")
+             (file (expand-file-name "vad.bin" dir)))
+        (write-region "" nil file nil 'silent)
+        (expect (transcripto-whisper-cpp-download-vad-model) :to-be nil)
+        (expect 'make-process :not :to-have-been-called)
+        (expect 'message :to-have-been-called-with "transcripto: %s is already there" file)
+        (expect (transcripto-whisper-cpp-download-vad-model 'force) :to-be 'fake-process)))))
 
 (defun transcripto-whisper-cpp-test--clear-log ()
   "Empty the `*transcripto*' buffer so a spec reads only its own lines."
@@ -345,6 +401,15 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
         (expect (file-exists-p part) :to-be nil)
         (expect (with-current-buffer "*transcripto*" (buffer-string))
                 :to-match (regexp-quote (concat "downloaded " file))))))
+
+  (it "replaces the model it was forced to fetch again"
+    (transcripto-whisper-cpp-test-with-temp-dir dir
+      (let ((part (expand-file-name "ggml-x.bin.part" dir))
+            (file (expand-file-name "ggml-x.bin" dir)))
+        (write-region "old" nil file nil 'silent)
+        (write-region "new" nil part nil 'silent)
+        (transcripto-whisper-cpp-test--finish '("true") part file)
+        (expect (with-temp-buffer (insert-file-contents file) (buffer-string)) :to-equal "new"))))
 
   (it "drops the part file after a failure"
     (transcripto-whisper-cpp-test-with-temp-dir dir
@@ -431,4 +496,8 @@ RETRY-URL reaches the sentinel as the URL to fetch again after a signal."
                 :to-match "downloading https://x/ggml-x.bin\n")))))
 
 (provide 'transcripto-whisper-cpp-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("gen/" . "test-check-gen-") ("tc/" . "test-check-"))
+;; End:
 ;;; transcripto-whisper-cpp-tests.el ends here

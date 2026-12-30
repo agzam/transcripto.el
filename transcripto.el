@@ -247,7 +247,7 @@ A backend without an `available-p' function counts as usable."
 ;;;; Segment merging
 
 (defconst transcripto--sentence-end-regexp
-  "[.!?…][]\"'”’)»]*\\'"
+  "[.!?…。．？！؟۔।][]\"'”’)»」』）]*\\'"
   "Regexp matching a sentence ending at the end of a cue.
 Terminal punctuation may be followed by closing quotes or brackets.")
 
@@ -341,12 +341,12 @@ A nil or non-positive MAX-CHARS returns SEGMENTS unchanged."
             (let* ((pieces (mapcar (lambda (line) (string-join line " ")) lines))
                    (start (transcripto-segment-start-ms segment))
                    (span (- (transcripto-segment-end-ms segment) start))
-                   (total (max 1 (apply #'+ (mapcar #'length pieces))))
+                   (total (apply #'+ (mapcar #'length pieces)))
+                   (shown 0)
                    (at start))
               (dolist (piece pieces)
-                (let ((end (if (eq piece (car (last pieces)))
-                               (transcripto-segment-end-ms segment)
-                             (+ at (round (* span (/ (float (length piece)) total)))))))
+                (setq shown (+ shown (length piece)))
+                (let ((end (+ start (round (* span (/ (float shown) total))))))
                   (push (transcripto-segment-create :start-ms at :end-ms end :text piece) chunked)
                   (setq at end)))))))
       (nreverse chunked))))
@@ -418,6 +418,11 @@ sentences once it would run longer than `transcripto-max-cue-seconds'."
    segments
    (or (and job (plist-get (transcripto-job-options job) :cues)) transcripto-cues)))
 
+(defun transcripto--cue-text (segment)
+  "Return the text of SEGMENT as cue lines wrapped at `transcripto-cue-width'."
+  (transcripto--wrap-text (transcripto--join-text (list (transcripto-segment-text segment)))
+                          transcripto-cue-width))
+
 (defun transcripto--render-srt (segments &optional job)
   "Render SEGMENTS as a SubRip (srt) document with the cues JOB asks for."
   (let ((index 0))
@@ -428,10 +433,16 @@ sentences once it would run longer than `transcripto-max-cue-seconds'."
                index
                (transcripto--format-timestamp (transcripto-segment-start-ms segment) ",")
                (transcripto--format-timestamp (transcripto-segment-end-ms segment) ",")
-               (transcripto--wrap-text (string-trim (transcripto-segment-text segment))
-                                       transcripto-cue-width)))
+               (transcripto--cue-text segment)))
      (transcripto--cue-segments segments job)
      "\n")))
+
+(defun transcripto--escape-vtt (text)
+  "Return TEXT with `&', `<' and `>', markup in WebVTT, replaced by entities."
+  (replace-regexp-in-string
+   "[&<>]"
+   (lambda (char) (cdr (assoc char '(("&" . "&amp;") ("<" . "&lt;") (">" . "&gt;")))))
+   text))
 
 (defun transcripto--render-vtt (segments &optional job)
   "Render SEGMENTS as a WebVTT document with the cues JOB asks for."
@@ -441,8 +452,7 @@ sentences once it would run longer than `transcripto-max-cue-seconds'."
              (format "%s --> %s\n%s\n"
                      (transcripto--format-timestamp (transcripto-segment-start-ms segment) ".")
                      (transcripto--format-timestamp (transcripto-segment-end-ms segment) ".")
-                     (transcripto--wrap-text (string-trim (transcripto-segment-text segment))
-                                             transcripto-cue-width)))
+                     (transcripto--escape-vtt (transcripto--cue-text segment))))
            (transcripto--cue-segments segments job)
            "\n")))
 
@@ -479,7 +489,10 @@ A URL source gets a link that opens the media at that offset, a file
 source a plain HH:MM:SS stamp."
   (let ((clock (transcripto--format-clock seconds)))
     (if-let* ((url (plist-get source :url)))
-        (format "[[%s][%s]]" (transcripto--url-at-seconds url seconds) clock)
+        (format "[[%s][%s]]"
+                ;; Org ends a link target at a bracket without a backslash.
+                (replace-regexp-in-string "[][]" "\\\\\\&" (transcripto--url-at-seconds url seconds))
+                clock)
       clock)))
 
 (defun transcripto--render-org (segments &optional job)
@@ -541,14 +554,21 @@ its temporary files."
 
 ;;;; Output naming
 
+(defconst transcripto--name-bytes 240
+  "Longest base name made from a title, in bytes.
+File systems stop at 255, and the extension needs a share of them.")
+
 (defun transcripto--sanitize-name (name)
-  "Return NAME reduced to characters a file name can hold."
-  (let ((clean (string-trim
-                (replace-regexp-in-string
-                 "[ \t\n\r]+" "-"
-                 (replace-regexp-in-string "[[:cntrl:]/\\\\:*?\"<>|]" "" name))
-                "-+" "-+")))
-    (if (string-empty-p clean) "transcript" clean)))
+  "Return NAME reduced to the characters and the length a file name can have."
+  (let* ((clean (replace-regexp-in-string
+                 "[[:cntrl:] /\\\\:*?\"<>|]+"
+                 (lambda (run) (if (string-match-p "[ \t\n\r]" run) "-" ""))
+                 name))
+         (fits-p (lambda (length)
+                   (<= (string-bytes (substring clean 0 length)) transcripto--name-bytes)))
+         (short (substring clean 0 (seq-find fits-p (number-sequence (length clean) 0 -1))))
+         (trimmed (string-trim short "-+" "-+")))
+    (if (string-empty-p trimmed) "transcript" trimmed)))
 
 (defun transcripto--url-slug (url)
   "Return an identifier taken from URL, or nil when URL has none."
@@ -796,12 +816,12 @@ wrap them; when it detects voice activity, `:vad' defaults to
                (transcripto-backend-supports-p backend 'max-len)
                (not (plist-member (transcripto-job-options job) :max-len)))
       (setf (transcripto-job-options job)
-            (plist-put (transcripto-job-options job) :max-len transcripto-cue-width)))
+            (append (transcripto-job-options job) (list :max-len transcripto-cue-width))))
     (when (and transcripto-skip-silence
                (transcripto-backend-supports-p backend 'vad)
                (not (plist-member (transcripto-job-options job) :vad)))
       (setf (transcripto-job-options job)
-            (plist-put (transcripto-job-options job) :vad t)))
+            (append (transcripto-job-options job) (list :vad t))))
     backend))
 
 (defun transcripto--skip-job-p (job)
@@ -1240,7 +1260,8 @@ The txt or org file JOB wrote is used when there is one; otherwise the
 segments of JOB are rendered as txt."
   (if-let* ((file (transcripto--prose-output job)))
       (with-temp-buffer
-        (insert-file-contents file)
+        (let ((coding-system-for-read 'utf-8-unix))
+          (insert-file-contents file))
         (buffer-string))
     (transcripto-render 'txt (transcripto-job-segments job) job)))
 
@@ -1314,11 +1335,12 @@ transcript is written by then."
 
 (defun transcripto-directory-media (directory &optional recursive)
   "Return the media files in DIRECTORY, in name order.
-RECURSIVE non-nil descends into its subdirectories."
+RECURSIVE non-nil descends into its subdirectories, except those that
+cannot be read."
   (sort (seq-filter #'transcripto--media-file-p
                     (if recursive
-                        (directory-files-recursively directory "")
-                      (directory-files directory t)))
+                        (directory-files-recursively directory "" nil t)
+                      (seq-remove #'file-directory-p (directory-files directory t))))
         #'string<))
 
 (defun transcripto-expand-sources (sources)

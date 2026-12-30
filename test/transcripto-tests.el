@@ -8,7 +8,14 @@
 ;;; Code:
 
 (require 'buttercup)
+(require 'org-element)
+(require 'spec-test)
+(require 'test-check)
 (require 'transcripto)
+(require 'transcripto-specs)
+(require 'transcripto-ytdlp)
+(require 'url-parse)
+(require 'url-util)
 
 ;;; Helpers
 
@@ -55,6 +62,47 @@
                    :title "Some Talk")
          overrides))
 
+;;; Reading the outputs back
+
+(defun transcripto-test--words (segments)
+  "Return the words of SEGMENTS in order."
+  (seq-mapcat (lambda (segment) (transcripto-specs-words (transcripto-segment-text segment))) segments))
+
+(defun transcripto-test--expect-wrapped (lines words width)
+  "Expect LINES to hold WORDS, each line as many as fit into WIDTH columns."
+  (expect (seq-mapcat #'transcripto-specs-words lines) :to-equal words)
+  (seq-do-indexed
+   (lambda (line i)
+     (let ((words (transcripto-specs-words line))
+           (next (nth (1+ i) lines)))
+       (expect line :to-equal (string-join words " "))
+       (when (< 1 (length words))
+         (expect (string-width line) :not :to-be-greater-than width))
+       (when next
+         (expect (string-width (concat line " " (car (transcripto-specs-words next))))
+                 :to-be-greater-than width))))
+   lines))
+
+(defun transcripto-test--read-srt (srt)
+  "Return the cues of SRT, a SubRip document, as (START-MS END-MS TEXT) lists.
+Every cue must be a block of its own, numbered from one."
+  (seq-map-indexed
+   (lambda (block i)
+     (seq-let (number timing &rest text) (split-string block "\n")
+       (expect number :to-equal (number-to-string (1+ i)))
+       (append (mapcar (lambda (stamp) (transcripto-ytdlp--timestamp-ms (string-replace "," "." stamp)))
+                       (split-string timing " --> "))
+               (list (string-join text " ")))))
+   (split-string (string-trim srt) "\n\n" t)))
+
+(defun transcripto-test--read-vtt (vtt)
+  "Return the cues of VTT, a WebVTT document, as (START-MS END-MS TEXT) lists."
+  (transcripto-test-with-temp-dir dir
+    (let ((file (expand-file-name "talk.vtt" dir))
+          (coding-system-for-write 'utf-8-unix))
+      (write-region vtt nil file nil 'silent)
+      (transcripto-test--tuples (transcripto-ytdlp-parse-vtt file)))))
+
 ;;; Timestamps
 
 (describe "transcripto--format-timestamp"
@@ -62,97 +110,117 @@
     (expect (transcripto--format-timestamp 1500 ",") :to-equal "00:00:01,500")
     (expect (transcripto--format-timestamp 1500 ".") :to-equal "00:00:01.500"))
 
-  (it "rolls over into minutes and hours"
-    (expect (transcripto--format-timestamp 3723456 ",") :to-equal "01:02:03,456"))
+  (it "rolls over into minutes and hours, a hundred of them too"
+    (expect (transcripto--format-timestamp 3723456 ",") :to-equal "01:02:03,456")
+    (expect (transcripto--format-timestamp 360000000 ",") :to-equal "100:00:00,000"))
 
   (it "clamps negative offsets to zero"
     (expect (transcripto--format-timestamp -5 ",") :to-equal "00:00:00,000")))
 
 (describe "transcripto--format-clock"
   (it "drops the fractional part"
-    (expect (transcripto--format-clock 3723.9) :to-equal "01:02:03")))
+    (expect (transcripto--format-clock 3723.9) :to-equal "01:02:03"))
+
+  (it "agrees with `format-seconds'"
+    (tc/checking "clock" 100 [seconds (gen/choose 0 400000)]
+      (expect (transcripto--format-clock seconds) :to-equal (format-seconds "%.2h:%.2m:%.2s" seconds)))
+    (expect (transcripto--format-clock 360000) :to-equal "100:00:00")))
 
 ;;; Segment chunking
 
 (describe "transcripto-chunk-segments"
-  (it "splits a wide segment between words and shares its time by character count"
+  (it "cuts the text like a wrapped line and shares its time by character count"
+    (tc/checking "chunk" (:num-tests 100 :max-size 30)
+        [text transcripto-specs-text
+         start (gen/choose 0 5000)
+         span (gen/choose 0 5000)
+         width (gen/choose 1 40)]
+      (let* ((pieces (transcripto-test--tuples
+                      (transcripto-chunk-segments
+                       (transcripto-test--segments (list start (+ start span) text)) width)))
+             (words (transcripto-specs-words text))
+             (texts (if (cdr pieces) (mapcar (lambda (piece) (nth 2 piece)) pieces) (list (string-join words " "))))
+             (total (length (string-join texts))))
+        (transcripto-test--expect-wrapped texts words width)
+        (unless (cdr pieces)
+          (expect pieces :to-equal (list (list start (+ start span) text))))
+        ;; each piece starts where the one before ends
+        (expect (mapcar #'car (cdr pieces)) :to-equal (mapcar #'cadr (butlast pieces)))
+        (expect (car (car pieces)) :to-equal start)
+        (expect (cadr (car (last pieces))) :to-equal (+ start span))
+        (seq-do-indexed
+         (pcase-lambda (`(,_ ,end ,_) i)
+           (let ((share (/ (float (length (string-join (seq-take texts (1+ i))))) total)))
+             (expect (abs (- end start (* span share))) :not :to-be-greater-than 0.5)))
+         pieces))))
+
+  (it "keeps the pieces inside a span too short for them"
     (expect (transcripto-test--tuples
-             (transcripto-chunk-segments
-              (transcripto-test--segments '(0 3000 "one two three four five six")) 13))
-            :to-equal '((0 1500 "one two three") (1500 3000 "four five six"))))
+             (transcripto-chunk-segments (transcripto-test--segments '(0 3 "a b c d e")) 1))
+            :to-equal '((0 1 "a") (1 1 "b") (1 2 "c") (2 2 "d") (2 3 "e"))))
 
   (it "leaves segments that fit, and blank ones, alone"
-    (let ((segments (transcripto-test--segments '(0 1000 "short") '(1000 2000 ""))))
+    (let ((segments (transcripto-test--segments '(0 1000 "short") '(1000 2000 "") '(2000 3000 nil))))
       (expect (transcripto-chunk-segments segments 10) :to-equal segments)))
-
-  (it "puts a word wider than the limit on a line of its own"
-    (expect (mapcar #'transcripto-segment-text
-                    (transcripto-chunk-segments
-                     (transcripto-test--segments '(0 1000 "a supercalifragilistic b")) 5))
-            :to-equal '("a" "supercalifragilistic" "b")))
 
   (it "does nothing without a positive limit"
     (let ((segments (transcripto-test--segments '(0 1000 "one two three four"))))
       (expect (transcripto-chunk-segments segments nil) :to-equal segments)
-      (expect (transcripto-chunk-segments segments 0) :to-equal segments))))
+      (expect (transcripto-chunk-segments segments 0) :to-equal segments)
+      (expect (length (transcripto-chunk-segments segments 1)) :to-equal 4))))
 
 ;;; Segment merging
 
+(defun transcripto-test--sentence-end-p (text)
+  "Return non-nil when the last word of TEXT is one that ends a sentence."
+  (member (car (last (transcripto-specs-words text)))
+          '("Stop." "\"No!\"" "wait…" "(really?)" "語。")))
+
 (describe "transcripto-merge-segments"
-  (it "joins cues until one ends a sentence"
-    (expect (transcripto-test--tuples
-             (transcripto-merge-segments
-              (transcripto-test--segments '(0 1000 "Hello there") '(1000 2000 "friend."))))
-            :to-equal '((0 2000 "Hello there friend."))))
+  (it "keeps every word and cuts only at sentence ends and long pauses"
+    (tc/checking "merge" (:num-tests 100 :max-size 40) [segments (s/gen :transcripto/segments)]
+      (let* ((spoken (seq-filter (pcase-lambda (`(,_ ,_ ,text)) (transcripto-specs-words text))
+                                 (transcripto-test--tuples segments)))
+             (cuts (seq-mapn (pcase-lambda (`(,_ ,end ,text) `(,start ,_ ,_))
+                               (or (transcripto-test--sentence-end-p text) (< 2000 (- start end))))
+                             spoken (cdr spoken)))
+             (merged (transcripto-merge-segments segments 2)))
+        (expect (transcripto-test--words merged) :to-equal (transcripto-test--words segments))
+        (dolist (text (mapcar #'transcripto-segment-text merged))
+          (expect text :to-equal (string-join (transcripto-specs-words text) " ")))
+        (expect (mapcar #'transcripto-segment-start-ms merged)
+                :to-equal (seq-keep (pcase-lambda (`(,cut (,start . ,_))) (and cut start))
+                                    (seq-mapn #'list (cons t cuts) spoken)))
+        (expect (mapcar #'transcripto-segment-end-ms merged)
+                :to-equal (seq-keep (pcase-lambda (`(,cut (,_ ,end . ,_))) (and cut end))
+                                    (seq-mapn #'list (append cuts '(t)) spoken))))))
 
-  (it "keeps sentences apart"
-    (expect (length (transcripto-merge-segments transcripto-test--cues)) :to-equal 2))
-
-  (it "splits on a pause even without punctuation"
-    (expect (transcripto-test--tuples
-             (transcripto-merge-segments
-              (transcripto-test--segments '(0 1000 "one") '(9000 10000 "two"))))
-            :to-equal '((0 1000 "one") (9000 10000 "two"))))
+  (it "ends a sentence at the full stop of any script"
+    (dolist (text '("终于到了。" "行きますか？」" "وصلنا؟" "ہم پہنچ گئے۔" "हम पहुँच गए।"))
+      (expect (length (transcripto-merge-segments
+                       (transcripto-test--segments (list 0 1000 text) '(1000 2000 "next"))))
+              :to-equal 2)))
 
   (it "honors an explicit gap argument"
     (expect (transcripto-test--tuples
              (transcripto-merge-segments
               (transcripto-test--segments '(0 1000 "one") '(9000 10000 "two"))
               30))
-            :to-equal '((0 10000 "one two"))))
-
-  (it "accepts a closing quote after the period"
-    (expect (transcripto-test--tuples
-             (transcripto-merge-segments
-              (transcripto-test--segments '(0 1000 "\"Stop.\"") '(1000 2000 "He left."))))
-            :to-equal '((0 1000 "\"Stop.\"") (1000 2000 "He left."))))
-
-  (it "collapses whitespace runs"
-    (expect (transcripto-test--tuples
-             (transcripto-merge-segments
-              (transcripto-test--segments '(0 1000 "  Hello \n there ") '(1000 2000 "friend."))))
-            :to-equal '((0 2000 "Hello there friend."))))
-
-  (it "drops blank cues"
-    (expect (transcripto-test--tuples
-             (transcripto-merge-segments
-              (transcripto-test--segments '(0 1000 "   ") '(1000 2000 "Alone."))))
-            :to-equal '((1000 2000 "Alone."))))
-
-  (it "returns nil for no segments"
-    (expect (transcripto-merge-segments nil) :to-be nil)))
+            :to-equal '((0 10000 "one two")))))
 
 (describe "transcripto-group-paragraphs"
-  (it "starts a paragraph after a long pause"
-    (expect (mapcar #'length
-                    (transcripto-group-paragraphs
-                     (transcripto-merge-segments transcripto-test--cues)))
-            :to-equal '(1 1)))
-
-  (it "keeps close sentences in one paragraph"
-    (expect (length (transcripto-group-paragraphs
-                     (transcripto-test--segments '(0 1000 "One.") '(1500 2000 "Two."))))
-            :to-equal 1)))
+  (it "keeps every segment and cuts exactly where a pause is longer than the gap"
+    (tc/checking "paragraphs" (:num-tests 100 :max-size 40) [segments (s/gen :transcripto/segments)]
+      (let ((paragraphs (transcripto-group-paragraphs segments 2))
+            (pause (lambda (segment next)
+                     (- (transcripto-segment-start-ms next) (transcripto-segment-end-ms segment)))))
+        (expect (apply #'append paragraphs) :to-equal segments)
+        (dolist (paragraph paragraphs)
+          (dolist (inside (seq-mapn pause paragraph (cdr paragraph)))
+            (expect inside :not :to-be-greater-than 2000)))
+        (dolist (between (seq-mapn (lambda (paragraph next) (funcall pause (car (last paragraph)) (car next)))
+                                   paragraphs (cdr paragraphs)))
+          (expect between :to-be-greater-than 2000))))))
 
 ;;; Writers
 
@@ -164,11 +232,53 @@
    '(10000 11000 "New paragraph here."))
   "Cue-sized segments: two sentences close together, one after a pause.")
 
+(describe "transcripto--wrap-text"
+  (it "breaks between words, each line as full as the width allows"
+    (tc/checking "wrap" (:num-tests 100 :max-size 40)
+        [text transcripto-specs-text
+         width (gen/choose 1 40)]
+      (transcripto-test--expect-wrapped (split-string (transcripto--wrap-text text width) "\n")
+                                        (transcripto-specs-words text) width)))
+
+  (it "returns the text unchanged without a width of one or more"
+    (expect (transcripto--wrap-text "one  two" nil) :to-equal "one  two")
+    (expect (transcripto--wrap-text "one  two" 0) :to-equal "one  two")))
+
 (describe "transcripto-cue-segments"
+  (it "fills a paragraph cue with sentences up to the limit, losing no word"
+    (tc/checking "cues" (:num-tests 100 :max-size 30) [segments (s/gen :transcripto/segments)]
+      (let* ((transcripto-max-cue-seconds 20)
+             (sentences (transcripto-test--tuples (transcripto-merge-segments segments)))
+             (cues (transcripto-cue-segments segments 'paragraph))
+             (tuples (transcripto-test--tuples cues)))
+        (expect (transcripto-test--words cues) :to-equal (transcripto-test--words segments))
+        (seq-mapn
+         (pcase-lambda (`(,start ,end ,_) next-cue)
+           (let ((inside (seq-filter (pcase-lambda (`(,at . ,_))
+                                       (and (<= start at) (or (null next-cue) (< at (car next-cue)))))
+                                     sentences))
+                 (next (assoc (car next-cue) sentences)))
+             (when (cdr inside)
+               (expect (- end start) :not :to-be-greater-than 20000))
+             (when next
+               (expect (or (< 2000 (- (car next) end)) (< 20000 (- (cadr next) start))) :to-be t))))
+         tuples (append (cdr tuples) '(nil))))))
+
+  (it "fills a paragraph cue to the very limit"
+    (let ((transcripto-max-cue-seconds 10))
+      (expect (mapcar #'transcripto-segment-text
+                      (transcripto-cue-segments
+                       (transcripto-test--segments '(500 6000 "One.") '(6000 10500 "Two.") '(10500 11000 "Three."))
+                       'paragraph))
+              :to-equal '("One. Two." "Three."))
+      (expect (length (transcripto-cue-segments
+                       (transcripto-test--segments '(500 6000 "One.") '(6000 10501 "Two.")) 'paragraph))
+              :to-equal 2)))
+
   (it "keeps the segments as they are, minus blank ones"
     (expect (transcripto-test--tuples
              (transcripto-cue-segments (append transcripto-test--talk
-                                               (transcripto-test--segments '(11000 12000 " ")))
+                                               (transcripto-test--segments '(11000 12000 " ") '(12000 13000 nil)))
                                        'segment))
             :to-equal '((0 1000 "Hello there") (1000 2000 "friend.")
                         (2500 3500 "How are you?") (10000 11000 "New paragraph here."))))
@@ -198,6 +308,26 @@
   (it "rejects an unknown unit"
     (expect (transcripto-cue-segments transcripto-test--talk 'word) :to-throw 'error)))
 
+(describe "the subtitle writers"
+  (it "write cues a player reads back as they were"
+    (tc/checking "subtitles" (:num-tests 100 :max-size 30)
+        [segments (s/gen :transcripto/segments)
+         unit (gen/elements '(segment sentence paragraph))
+         width (gen/elements '(nil 0 5 42))]
+      (let* ((transcripto-cues unit)
+             (transcripto-cue-width width)
+             (cues (mapcar (pcase-lambda (`(,start ,end ,text))
+                             (list start end (string-join (transcripto-specs-words text) " ")))
+                           (transcripto-test--tuples (transcripto-cue-segments segments unit)))))
+        (expect (transcripto-test--read-srt (transcripto-render 'srt segments)) :to-equal cues)
+        (expect (transcripto-test--read-vtt (transcripto-render 'vtt segments)) :to-equal cues))))
+
+  (it "keep a cue on one line when wrapping is off, whatever its text holds"
+    (let ((transcripto-cues 'segment)
+          (transcripto-cue-width nil))
+      (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "one\n\ntwo")))
+              :to-equal "1\n00:00:00,000 --> 00:00:01,000\none two\n"))))
+
 (describe "transcripto-render srt"
   (it "numbers cues and separates them with a blank line"
     (let ((transcripto-cues 'segment))
@@ -211,22 +341,6 @@
     (let ((transcripto-cue-width 10))
       (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "one two three four")))
               :to-equal "1\n00:00:00,000 --> 00:00:01,000\none two\nthree four\n")))
-
-  (it "measures cue width in columns, not characters"
-    (let ((transcripto-cue-width 5))
-      (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "日本 語")))
-              :to-equal "1\n00:00:00,000 --> 00:00:01,000\n日本\n語\n")))
-
-  (it "leaves cue text alone when wrapping is off"
-    (let ((transcripto-cue-width nil))
-      (expect (transcripto-render 'srt (transcripto-test--segments '(0 1000 "one two three four")))
-              :to-equal "1\n00:00:00,000 --> 00:00:01,000\none two three four\n")))
-
-  (it "skips blank cues"
-    (let ((transcripto-cues 'segment))
-      (expect (transcripto-render
-               'srt (transcripto-test--segments '(0 1000 " ") '(1000 2000 "Only one.")))
-              :to-equal "1\n00:00:01,000 --> 00:00:02,000\nOnly one.\n")))
 
   (it "holds a paragraph per cue by default, wrapped at the cue width"
     (let ((transcripto-cues 'paragraph)
@@ -247,6 +361,11 @@
                                 "3\n00:00:10,000 --> 00:00:11,000\nNew paragraph here.\n")))))
 
 (describe "transcripto-render vtt"
+  (it "escapes the characters WebVTT reads as markup"
+    (let ((transcripto-cues 'segment))
+      (expect (transcripto-render 'vtt (transcripto-test--segments '(0 1000 "R&D: a <b> --> &lt;")))
+              :to-equal "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nR&amp;D: a &lt;b&gt; --&gt; &amp;lt;\n")))
+
   (it "writes the WEBVTT header and dot separators"
     (let ((transcripto-cues 'segment))
       (expect (transcripto-render
@@ -265,11 +384,53 @@
                               "00:00:10.000 --> 00:00:11.000\nNew paragraph here.\n"))))
 
 (describe "transcripto-render txt"
+  (it "writes every word, a line per paragraph and a blank line between two"
+    (tc/checking "txt" (:num-tests 50 :max-size 30) [segments (s/gen :transcripto/segments)]
+      (let ((paragraphs (transcripto-group-paragraphs (transcripto-merge-segments segments))))
+        (expect (split-string (string-remove-suffix "\n" (transcripto-render 'txt segments)) "\n\n" t)
+                :to-equal (mapcar (lambda (paragraph) (string-join (transcripto-test--words paragraph) " "))
+                                  paragraphs)))))
+
   (it "writes one paragraph per line"
     (expect (transcripto-render 'txt transcripto-test--cues)
             :to-equal "Hello there friend.\n\nNew paragraph here.\n")))
 
+(defconst transcripto-test--url
+  (gen/let [base (gen/elements '("https://www.youtube.com/watch" "https://youtu.be/abc" "https://x.com/a%20b.mp4"
+                                 "http://[::1]/v.mp4" "https://x.com/talk[1080p].mp4"))
+            query (gen/list-distinct (gen/elements '("v=abc" "t=1m2s" "list=PL1" "at=3"))
+                                     '(:max-elements 3))
+            fragment (gen/elements '("" "#frag" "#t=5"))]
+    (concat base (if query (concat "?" (string-join query "&")) "") fragment))
+  "Generator of URLs with start times, other parameters, fragments and brackets.")
+
 (describe "transcripto-render org"
+  (it "writes a subtree Org reads back: the title, the source and a link before each sentence"
+    (tc/checking "org" (:num-tests 40 :max-size 15)
+        [segments (s/gen :transcripto/segments)
+         url transcripto-test--url]
+      (with-temp-buffer
+        (insert (transcripto-render 'org segments (transcripto-job-create
+                                                   :source (list :type 'url :url url :title "A talk"))))
+        (delay-mode-hooks (org-mode))
+        (let* ((tree (org-element-parse-buffer))
+               (headline (org-element-map tree 'headline #'identity nil t)))
+          (expect (org-element-property :raw-value headline) :to-equal "A talk")
+          (expect (org-element-property :SOURCE headline) :to-equal url)
+          (expect (org-element-map tree 'link
+                    (lambda (link)
+                      (goto-char (org-element-property :end link))
+                      (list (org-element-property :raw-link link)
+                            (buffer-substring-no-properties (org-element-property :contents-begin link)
+                                                            (org-element-property :contents-end link))
+                            (buffer-substring-no-properties (point) (line-end-position)))))
+                  :to-equal (mapcar (pcase-lambda (`(,start ,_ ,text))
+                                      (let ((seconds (/ start 1000)))
+                                        (list (transcripto--url-at-seconds url seconds)
+                                              (transcripto--format-clock seconds)
+                                              text)))
+                                    (transcripto-test--tuples (transcripto-merge-segments segments))))))))
+
   (it "heads the subtree with the source name and a plain clock"
     (expect (transcripto-render 'org transcripto-test--cues (transcripto-test--file-job))
             :to-equal (concat "* talk\n"
@@ -292,6 +453,10 @@
                               "[[https://www.youtube.com/watch?v=abc123&t=10][00:00:10]]"
                               " New paragraph here.\n")))
 
+  (it "escapes the brackets of a URL, which would end the link"
+    (expect (transcripto-org-timestamp '(:type url :url "https://x.com/talk[1080p].mp4") 5)
+            :to-equal "[[https://x.com/talk\\[1080p\\].mp4?t=5][00:00:05]]"))
+
   (it "obeys `transcripto-org-link-function'"
     (let ((transcripto-org-link-function (lambda (_source seconds) (format "<%d>" seconds))))
       (expect (transcripto-render 'org transcripto-test--cues (transcripto-test--file-job))
@@ -306,6 +471,19 @@
     (expect (transcripto-render 'docx nil) :to-throw 'error)))
 
 (describe "transcripto--url-at-seconds"
+  (it "sets the start time and leaves the rest of the URL alone"
+    (tc/checking "url" 200 [url transcripto-test--url seconds (gen/choose 0 40000)]
+      (let* ((parse (lambda (url)
+                      (pcase-let* ((parsed (url-generic-parse-url url))
+                                   (`(,path . ,query) (url-path-and-query parsed)))
+                        (list (list (url-type parsed) (url-host parsed) path (url-target parsed))
+                              (and query (url-parse-query-string query))))))
+             (before (funcall parse url))
+             (after (funcall parse (transcripto--url-at-seconds url seconds))))
+        (expect (car after) :to-equal (car before))
+        (expect (assoc "t" (cadr after)) :to-equal (list "t" (number-to-string seconds)))
+        (expect (assoc-delete-all "t" (cadr after)) :to-equal (assoc-delete-all "t" (cadr before))))))
+
   (it "appends to a URL that already carries a query"
     (expect (transcripto--url-at-seconds "https://x.com/w?v=1" 42)
             :to-equal "https://x.com/w?v=1&t=42"))
@@ -324,7 +502,45 @@
     (expect (transcripto--url-at-seconds "https://x.com/a?t=99#frag" 5)
             :to-equal "https://x.com/a?t=5#frag")))
 
+;;; Temporary files
+
+(describe "transcripto-temp-directory"
+  (it "creates a directory once and again when it is gone"
+    (let* ((transcripto--temp-directory nil)
+           (directory (transcripto-temp-directory)))
+      (expect (file-name-nondirectory (directory-file-name directory)) :to-match "\\`transcripto")
+      (expect (directory-name-p directory) :to-be-truthy)
+      (expect (file-directory-p directory) :to-be t)
+      (expect (transcripto-temp-directory) :to-equal directory)
+      (delete-directory directory)
+      (let ((again (transcripto-temp-directory)))
+        (expect (file-directory-p again) :to-be t)
+        (delete-directory again)))))
+
 ;;; Output naming
+
+(describe "transcripto--sanitize-name"
+  (it "makes any title a name for a file inside the directory"
+    (transcripto-test-with-temp-dir dir
+      (tc/checking "name" (:num-tests 100 :max-size 150)
+          [title (gen/fmap #'string-join
+                           (gen/list (gen/elements '("a" "Talk" "." ".." "/" "\\" ":" "*" "?" "\"" "<" ">" "|" " " "\n"
+                                                     "\t" "\0" "-" "%" "~" "$" "#" "語" "👩‍🚀" "ñ"))))]
+        (let ((file (expand-file-name (concat (transcripto--sanitize-name title) ".json") dir)))
+          (expect (file-name-directory file) :to-equal dir)
+          (expect (file-name-base file) :not :to-equal "")
+          (write-region "" nil file nil 'silent)
+          (expect (file-exists-p file) :to-be t)
+          (delete-file file)))))
+
+  (it "keeps the words of a title apart and names a title without any `transcript'"
+    (expect (transcripto--sanitize-name "What's new?  Part 1/2\n(live)") :to-equal "What's-new-Part-12-(live)")
+    (expect (transcripto--sanitize-name "???") :to-equal "transcript"))
+
+  (it "cuts a title longer than a file name can be"
+    (expect (transcripto--sanitize-name (make-string 100 ?語)) :to-equal (make-string 80 ?語))
+    (expect (transcripto--sanitize-name (concat (make-string 79 ?語) " " (make-string 20 ?語)))
+            :to-equal (make-string 79 ?語))))
 
 (describe "transcripto-source-name"
   (it "takes the base name of a file"
@@ -345,7 +561,10 @@
 
   (it "falls back to the last path segment"
     (expect (transcripto-source-name '(:type url :url "https://youtu.be/xyz789"))
-            :to-equal "xyz789")))
+            :to-equal "xyz789"))
+
+  (it "is `transcript' for a URL without a path"
+    (expect (transcripto-source-name '(:type url :url "https://x.com/")) :to-equal "transcript")))
 
 (describe "transcripto-output-file"
   (it "writes next to the source by default"
@@ -458,8 +677,9 @@ OVERRIDES come first: a constructor keyword takes its leftmost value."
 (describe "transcripto-register-backend"
   (it "registers a backend under its name"
     (let ((transcripto-backends nil))
-      (transcripto-register-backend (transcripto-test--backend 'fake))
-      (expect (transcripto-backend-name (transcripto-get-backend 'fake)) :to-equal 'fake)))
+      (let ((backend (transcripto-test--backend 'fake)))
+        (expect (transcripto-register-backend backend) :to-be backend)
+        (expect (transcripto-get-backend 'fake) :to-be backend))))
 
   (it "replaces a backend of the same name"
     (let ((transcripto-backends nil))
@@ -508,4 +728,8 @@ OVERRIDES come first: a constructor keyword takes its leftmost value."
       (expect (length (transcripto-available-backends)) :to-equal 1))))
 
 (provide 'transcripto-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("s/" . "spec-") ("gen/" . "test-check-gen-") ("tc/" . "test-check-"))
+;; End:
 ;;; transcripto-tests.el ends here

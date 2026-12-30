@@ -284,7 +284,7 @@ detection, the detected code lands in its options as `:detected-language'."
          (detected (alist-get 'language (alist-get 'result json))))
     (when (and detected (equal (transcripto-whisper-cpp--language job) "auto"))
       (setf (transcripto-job-options job)
-            (plist-put (transcripto-job-options job) :detected-language detected)))
+            (plist-put (copy-sequence (transcripto-job-options job)) :detected-language detected)))
     (mapcar (lambda (item)
               (let ((offsets (alist-get 'offsets item)))
                 (transcripto-segment-create

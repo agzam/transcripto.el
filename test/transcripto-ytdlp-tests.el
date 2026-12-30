@@ -9,6 +9,7 @@
 ;;; Code:
 
 (require 'buttercup)
+(require 'test-check)
 (require 'transcripto-ytdlp)
 
 ;;; Helpers
@@ -31,10 +32,94 @@
 
 (defun transcripto-ytdlp-test--parse-string (vtt)
   "Parse the WebVTT document VTT from a temporary file."
-  (let ((file (make-temp-file "transcripto-test" nil ".vtt" vtt)))
+  (let ((file (make-temp-file "transcripto-test" nil ".vtt"))
+        (coding-system-for-write 'utf-8-unix))
     (unwind-protect
-        (transcripto-ytdlp-test--tuples (transcripto-ytdlp-parse-vtt file))
+        (progn
+          (write-region vtt nil file nil 'silent)
+          (transcripto-ytdlp-test--tuples (transcripto-ytdlp-parse-vtt file)))
       (delete-file file))))
+
+;;; Generated documents
+
+(defconst transcripto-ytdlp-test--line
+  (gen/fmap (lambda (pieces)
+              (cons (mapconcat #'car pieces " ")
+                    (string-join (remove "" (mapcar #'cdr pieces)) " ")))
+            (gen/not-empty
+             (gen/list
+              (gen/elements '(("Hi" . "Hi") ("más" . "más") ("10:30" . "10:30") ("a > b" . "a > b")
+                              ("<b>Tom</b>" . "Tom") ("<v Ann>yes" . "yes") ("<c></c>" . "")
+                              ("&amp;" . "&") ("AT&T;" . "AT&T;") ("&lt;i&gt;" . "<i>")
+                              ("&amp;lt;" . "&lt;") ("x&nbsp;y" . "x y") ("\t  " . "")
+                              ("&#39;n&quot;" . "'n\"") ("&#x263A;" . "☺") ("&#92;1" . "\\1"))))))
+  "Generator of (MARKUP . TEXT): a cue line and what it says.")
+
+(defconst transcripto-ytdlp-test--cue
+  (gen/let [before (gen/elements '("" "  " "7\n" "intro\n"))
+            start (gen/choose 0 8000000)
+            length (gen/choose 0 9000)
+            short gen/boolean
+            arrow (gen/elements '(" --> " "  -->  " "\t-->\t"))
+            settings (gen/elements '("" " line:0" " align:start position:0%"))
+            lines (gen/vector transcripto-ytdlp-test--line 0 3)]
+    (let ((stamp (lambda (ms)
+                   (let ((full (transcripto--format-timestamp ms ".")))
+                     (if short (string-remove-prefix "00:" full) full))))
+          (text (string-join (remove "" (mapcar #'cdr lines)) " ")))
+      (cons (concat before (funcall stamp start) arrow (funcall stamp (+ start length)) settings
+                    (mapconcat (lambda (line) (concat "\n" (car line))) lines ""))
+            (unless (string-empty-p text) (list start (+ start length) text)))))
+  "Generator of (BLOCK . TUPLE): a cue and its segment, nil for a cue without text.")
+
+(defconst transcripto-ytdlp-test--document
+  (gen/let [header (gen/elements '("WEBVTT" "WEBVTT - a title" "WEBVTT\nKind: captions\nLanguage: en"))
+            blocks (gen/list
+                    (gen/tuple
+                     (gen/elements '("\n\n" "\n\n\n"))
+                     (gen/frequency
+                      [[4 transcripto-ytdlp-test--cue]
+                       [1 (gen/elements '(("NOTE") ("NOTE made by hand\non two lines")
+                                          ("STYLE\n::cue { color: red }") ("not a cue")))]])))
+            end (gen/elements '("" "\n" "\n\n"))
+            eol (gen/elements '("\n" "\r\n"))]
+    (cons (concat (string-replace "\n" eol header)
+                  (mapconcat (pcase-lambda (`[,gap (,block . ,_)]) (string-replace "\n" eol (concat gap block)))
+                             blocks "")
+                  end)
+          (seq-keep (pcase-lambda (`[,_ (,_ . ,tuple)]) tuple) blocks)))
+  "Generator of (DOCUMENT . TUPLES): a WebVTT file and its segments.")
+
+(defconst transcripto-ytdlp-test--rolling-lines
+  (gen/fmap (lambda (counts)
+              (seq-map-indexed (lambda (count i)
+                                 (mapcar (lambda (n) (format "w%d.%d" i n)) (number-sequence 0 count)))
+                               ;; one line of two words, so the file has a word timestamp
+                               (cons 1 counts)))
+            (gen/list (gen/choose 0 4)))
+  "Generator of caption lines, lists of words, none like another.")
+
+(defun transcripto-ytdlp-test--rolling-document (lines)
+  "Return LINES the way YouTube writes generated captions.
+Each cue repeats the line before and spells the new one with word
+timestamps, a 10 ms cue holds the new line, and a line of one space
+pads both."
+  (concat
+   "WEBVTT\nKind: captions\nLanguage: en\n\n"
+   (mapconcat
+    (lambda (i)
+      (let ((stamp (lambda (ms) (transcripto--format-timestamp (+ (* 2000 i) ms) ".")))
+            (line (nth i lines))
+            (settings " align:start position:0%\n"))
+        (concat (funcall stamp 0) " --> " (funcall stamp 1990) settings
+                (if (= i 0) " " (string-join (nth (1- i) lines) " ")) "\n"
+                (car line)
+                (mapconcat (lambda (word) (format "<%s><c> %s</c>" (funcall stamp 500) word)) (cdr line) "")
+                "\n\n"
+                (funcall stamp 1990) " --> " (funcall stamp 2000) settings
+                (string-join line " ") "\n \n")))
+    (number-sequence 0 (1- (length lines)))
+    "\n")))
 
 ;;; Command lines
 
@@ -93,6 +178,46 @@
               :to-equal '("https://youtu.be/abc" "--cookies-from-browser" "firefox")))))
 
 ;;; WebVTT parsing
+
+(describe "transcripto-ytdlp--timestamp-ms"
+  (it "reads back every timestamp the vtt writer makes, with or without hours"
+    (tc/checking "timestamp" 200 [ms (gen/choose 0 400000000)]
+      (let ((stamp (transcripto--format-timestamp ms ".")))
+        (expect (transcripto-ytdlp--timestamp-ms stamp) :to-equal ms)
+        (expect (transcripto-ytdlp--timestamp-ms (substring stamp (1+ (string-search ":" stamp))))
+                :to-equal (% ms 3600000)))))
+
+  (it "is nil unless the string starts with a timestamp"
+    (expect (transcripto-ytdlp--timestamp-ms "at 00:01.000") :to-be nil)
+    (expect (transcripto-ytdlp--timestamp-ms "1.000") :to-be nil)))
+
+(describe "transcripto-ytdlp--decode-entities"
+  (it "agrees with libxml on named and numeric references"
+    (assume (libxml-available-p) "Emacs has no libxml")
+    (tc/checking "entities" 200
+        [parts (gen/list (gen/elements '("&amp;" "&lt;" "&gt;" "&quot;" "&apos;" "&#39;" "&#x27;" "&#XE9;"
+                                         "&#92;" "&lrm;" "&rlm;" "&" ";" "b" " ")))]
+      (let ((text (concat "a" (string-join parts) "z")))
+        (expect (transcripto-ytdlp--decode-entities text)
+                :to-equal (with-temp-buffer
+                            (insert "<p>" text "</p>")
+                            (nth 2 (nth 2 (nth 2 (libxml-parse-html-region (point-min) (point-max))))))))))
+
+  (it "leaves an entity it does not know as it is"
+    (expect (transcripto-ytdlp--decode-entities "&AMP; &nope; AT&T; &#99999999;")
+            :to-equal "&AMP; &nope; AT&T; &#99999999;")))
+
+(describe "transcripto-ytdlp-parse-vtt on generated documents"
+  (it "returns the cues with text and nothing else"
+    (tc/checking "document" (:num-tests 150 :max-size 40) [document transcripto-ytdlp-test--document]
+      (expect (transcripto-ytdlp-test--parse-string (car document)) :to-equal (cdr document))))
+
+  (it "returns each line of rolling captions once, for as long as it was new"
+    (tc/checking "rolling" (:num-tests 50 :max-size 20) [lines transcripto-ytdlp-test--rolling-lines]
+      (expect (transcripto-ytdlp-test--parse-string (transcripto-ytdlp-test--rolling-document lines))
+              :to-equal (seq-map-indexed (lambda (line i)
+                                           (list (* 2000 i) (+ (* 2000 i) 1990) (string-join line " ")))
+                                         lines)))))
 
 (describe "transcripto-ytdlp-parse-vtt on captions the uploader wrote"
   :var (segments)
@@ -154,18 +279,36 @@
             :to-be nil)))
 
 (describe "transcripto-ytdlp-parse-vtt on hand-written documents"
-  (it "decodes entities, strips formatting tags and squeezes spaces"
+  (it "takes no text for an empty cue from the block after it"
     (expect (transcripto-ytdlp-test--parse-string
-             "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\n<b>Tom</b> &amp; <i>Jerry</i>&nbsp;&lt;3\n")
-            :to-equal '((1000 2500 "Tom & Jerry <3"))))
-
-  (it "ignores the header, cue identifiers and NOTE blocks"
+             "WEBVTT\n\n1\n00:01.000 --> 00:02.000\n\n2\n00:02.000 --> 00:03.000\nHi\n")
+            :to-equal '((2000 3000 "Hi")))
     (expect (transcripto-ytdlp-test--parse-string
-             "WEBVTT\nKind: captions\n\nNOTE\nmade by hand\n\nintro\n00:00.500 --> 00:02.000 line:0\nHi there\n\n2\n00:02.000 --> 01:00:03.250\nBye\n")
-            :to-equal '((500 2000 "Hi there") (2000 3603250 "Bye"))))
+             "WEBVTT\n\n00:01.000 --> 00:02.000\n\nNOTE made by hand\n")
+            :to-be nil))
 
-  (it "returns nothing for a document without cues"
-    (expect (transcripto-ytdlp-test--parse-string "WEBVTT\n\n") :to-equal nil)))
+  (it "reads a cue that follows another without a blank line"
+    (expect (transcripto-ytdlp-test--parse-string
+             "WEBVTT\n\n00:01.000 --> 00:02.000\nHi\n00:02.000 --> 00:03.000\nBye\n")
+            :to-equal '((1000 2000 "Hi") (2000 3000 "Bye"))))
+
+  (it "reads a timing line with tabs around the arrow"
+    (expect (transcripto-ytdlp-test--parse-string "WEBVTT\n\n00:01.000\t-->\t00:02.000\nHi\n")
+            :to-equal '((1000 2000 "Hi"))))
+
+  (it "skips a cue whose times it cannot read"
+    (expect (transcripto-ytdlp-test--parse-string
+             "WEBVTT\n\n0:01.000 --> 0:02.000\nHi\n\n00:02.000 --> 00:03.000\nBye\n")
+            :to-equal '((2000 3000 "Bye"))))
+
+  (it "reads UTF-8 whatever coding system Emacs prefers"
+    (with-coding-priority '(iso-latin-1)
+      (expect (transcripto-ytdlp-test--parse-string "WEBVTT\n\n00:01.000 --> 00:02.000\nmás libros\n")
+              :to-equal '((1000 2000 "más libros"))))))
 
 (provide 'transcripto-ytdlp-tests)
+
+;; Local Variables:
+;; read-symbol-shorthands: (("gen/" . "test-check-gen-") ("tc/" . "test-check-"))
+;; End:
 ;;; transcripto-ytdlp-tests.el ends here
